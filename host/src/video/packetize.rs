@@ -4,8 +4,8 @@
 //! urutan pengisian header: sebagian field diisi SEBELUM paritas dihitung (ikut terlindungi FEC), sebagian
 //! SESUDAHNYA di semua shard (client mengisi ulang sendiri pada shard yang dipulihkan).
 
-use cloudpc_stream_proto::fec::{encode_parity, MAX_SHARDS};
-use cloudpc_stream_proto::video::{
+use cgi_stream_proto::fec::{encode_parity, MAX_SHARDS};
+use cgi_stream_proto::video::{
     pack_multi_fec_blocks, video_iv, FecInfo, FrameType, ShortFrameHeader, ENC_VIDEO_PREFIX_SIZE, FLAG_CONTAINS_PIC_DATA, FLAG_EOF, FLAG_SOF, MAX_FEC_BLOCKS, MULTI_FEC_FLAGS,
     SHORT_FRAME_HEADER_SIZE, VIDEO_PACKET_HEADER_SIZE,
 };
@@ -181,8 +181,8 @@ impl Packetizer {
 mod tests {
     use super::*;
     use crate::crypto::gcm_decrypt;
-    use cloudpc_stream_proto::fec::{gf_inv, gf_mul, parity_coefficient};
-    use cloudpc_stream_proto::video::{unpack_multi_fec_blocks, VideoPacketHeader};
+    use cgi_stream_proto::fec::{gf_inv, gf_mul, parity_coefficient};
+    use cgi_stream_proto::video::{unpack_multi_fec_blocks, VideoPacketHeader};
 
     const PACKET_SIZE: u32 = 1392;
     const PAYLOAD: usize = PACKET_SIZE as usize + 16 - VIDEO_PACKET_HEADER_SIZE;

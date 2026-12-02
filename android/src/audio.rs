@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use cloudpc_stream_client::audio::{CHANNELS, SAMPLE_RATE};
-use cloudpc_stream_client::session::AudioSink;
+use cgi_stream_client::audio::{CHANNELS, SAMPLE_RATE};
+use cgi_stream_client::session::AudioSink;
 use ndk::audio::{AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStream, AudioStreamBuilder};
 
 /// Antrean paling panjang 120 ms; lebih dari itu sampel tertua dibuang supaya suara tidak makin tertinggal dari gambar.

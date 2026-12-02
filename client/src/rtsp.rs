@@ -9,9 +9,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use cloudpc_stream_common::secure::{rtsp_read, rtsp_seal};
-use cloudpc_stream_proto::control::{client_feature, encryption, Origin};
-use cloudpc_stream_proto::rtsp::{sdp_attributes, Request, Response};
+use cgi_stream_common::secure::{rtsp_read, rtsp_seal};
+use cgi_stream_proto::control::{client_feature, encryption, Origin};
+use cgi_stream_proto::rtsp::{sdp_attributes, Request, Response};
 
 use crate::http;
 
@@ -51,7 +51,7 @@ pub struct HostOffer {
     pub ref_invalidation: bool,
     pub hevc: bool,
     pub av1: bool,
-    /// Host punya keluaran mikrofon (ekstensi CloudPC); Sunshine asli tidak pernah menyatakannya.
+    /// Host punya keluaran mikrofon (ekstensi CGI); Sunshine asli tidak pernah menyatakannya.
     pub mic: bool,
 }
 
@@ -148,7 +148,7 @@ fn parse_offer(sdp: &[u8]) -> HostOffer {
         ref_invalidation: attrs.contains_key("x-nv-video[0].refPicInvalidation"),
         hevc: text.contains("sprop-parameter-sets=AAAAAU"),
         av1: text.contains("AV1/90000"),
-        mic: attrs.contains_key(cloudpc_stream_proto::mic::SDP_ATTRIBUTE),
+        mic: attrs.contains_key(cgi_stream_proto::mic::SDP_ATTRIBUTE),
     }
 }
 
@@ -225,7 +225,7 @@ pub fn handshake(host: &str, session_url: &str, key: [u8; 16], choose: impl FnOn
     let describe = rtsp.call("DESCRIBE", target, &[("Accept", "application/sdp".into()), ("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT".into())], Vec::new())?;
     let offer = parse_offer(&describe.payload);
     let params = choose(&offer)?;
-    // Semua enkripsi yang didukung host dinyalakan: stream CloudPC lewat internet.
+    // Semua enkripsi yang didukung host dinyalakan: stream CGI lewat internet.
     let encryption = offer.encryption_supported & (encryption::CONTROL_V2 | encryption::VIDEO | encryption::AUDIO);
     if encryption & offer.encryption_requested != offer.encryption_requested {
         return Err("host meminta enkripsi yang tidak didukung client ini".into());
@@ -270,7 +270,7 @@ mod tests {
         assert!(sdp.starts_with("v=0\r\no=android 0 14 IN IPv4 203.0.113.10\r\ns=NVIDIA Streaming Client\r\n"));
         assert!(sdp.ends_with("t=0 0\r\nm=video 47998  \r\n"));
         let attrs = sdp_map(&sdp);
-        // Atribut yang wajib bagi Sunshine (`args.at(...)` di rtsp.cpp) dan host CloudPC (`StreamConfig::from_sdp`).
+        // Atribut yang wajib bagi Sunshine (`args.at(...)` di rtsp.cpp) dan host CGI (`StreamConfig::from_sdp`).
         for name in [
             "x-nv-audio.surround.numChannels",
             "x-nv-audio.surround.channelMask",
@@ -312,7 +312,7 @@ mod tests {
     fn host_offer_from_describe() {
         let sunshine = b"a=x-ss-general.featureFlags:3\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:1\na=x-nv-video[0].refPicInvalidation:1\nsprop-parameter-sets=AAAAAU\na=rtpmap:98 AV1/90000\n";
         assert_eq!(parse_offer(sunshine), HostOffer { encryption_supported: 7, encryption_requested: 1, ref_invalidation: true, hevc: true, av1: true, mic: false });
-        assert!(parse_offer(b"a=x-ss-general.encryptionSupported:7\na=x-cloudpc-mic:1\n").mic, "host CloudPC dengan keluaran mikrofon");
+        assert!(parse_offer(b"a=x-ss-general.encryptionSupported:7\na=x-cgi-mic:1\n").mic, "host dengan keluaran mikrofon");
         assert_eq!(parse_offer(b"a=x-ss-general.encryptionSupported:5\n"), HostOffer { encryption_supported: 5, ..Default::default() });
     }
 }

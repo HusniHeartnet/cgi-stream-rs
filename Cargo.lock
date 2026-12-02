@@ -117,21 +117,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common",
- "inout",
-]
-
-[[package]]
-name = "cloudpc-stream-android"
+name = "cgi-stream-android"
 version = "0.0.1"
 dependencies = [
- "cloudpc-stream-client",
- "cloudpc-stream-proto",
+ "cgi-stream-client",
+ "cgi-stream-proto",
  "jni",
  "ndk",
  "serde",
@@ -139,12 +129,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloudpc-stream-client"
+name = "cgi-stream-client"
 version = "0.0.1"
 dependencies = [
- "cloudpc-stream-common",
- "cloudpc-stream-host",
- "cloudpc-stream-proto",
+ "cgi-stream-common",
+ "cgi-stream-host",
+ "cgi-stream-proto",
  "embed-resource",
  "libc",
  "libloading",
@@ -160,12 +150,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloudpc-stream-common"
+name = "cgi-stream-common"
 version = "0.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
- "cloudpc-stream-proto",
+ "cgi-stream-proto",
  "rand",
  "rcgen",
  "rsa",
@@ -176,11 +166,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloudpc-stream-host"
+name = "cgi-stream-host"
 version = "0.0.1"
 dependencies = [
- "cloudpc-stream-common",
- "cloudpc-stream-proto",
+ "cgi-stream-common",
+ "cgi-stream-proto",
  "libloading",
  "moq-nvenc",
  "rand",
@@ -197,10 +187,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloudpc-stream-proto"
+name = "cgi-stream-proto"
 version = "0.0.1"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common",
+ "inout",
 ]
 
 [[package]]

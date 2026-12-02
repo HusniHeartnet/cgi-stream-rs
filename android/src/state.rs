@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use cloudpc_stream_client::input::InputPacket;
+use cgi_stream_client::input::InputPacket;
 
 use crate::gesture::Trackpad;
 use crate::gyro::Gyro;

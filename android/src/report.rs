@@ -1,4 +1,4 @@
-//! Log stream bergaya Moonlight untuk aplikasi CloudPC. Format baris dan blok "Global video stats" SAMA dengan client
+//! Log stream bergaya Moonlight untuk aplikasi CGI. Format baris dan blok "Global video stats" SAMA dengan client
 //! desktop (`client/src/main.rs`), karena aplikasi membacanya dengan `parse_stream_log` yang sama untuk dikirim ke server.
 
 use std::fs::File;
@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use cloudpc_stream_client::session::{Event, StreamReport};
-use cloudpc_stream_client::video::DisplayReport;
+use cgi_stream_client::session::{Event, StreamReport};
+use cgi_stream_client::video::DisplayReport;
 
 pub struct Log {
     file: Option<File>,
@@ -23,10 +23,10 @@ impl Log {
         Log { file: File::create(path).ok(), started: Instant::now() }
     }
 
-    /// Satu baris `HH:MM:SS - CloudPC Info: ...` (waktu sejak stream dibuka).
+    /// Satu baris `HH:MM:SS - CGI Info: ...` (waktu sejak stream dibuka).
     pub fn line(&mut self, text: &str) {
         let t = self.started.elapsed().as_secs();
-        self.raw(&format!("{:02}:{:02}:{:02} - CloudPC Info: {text}", t / 3600, t / 60 % 60, t % 60));
+        self.raw(&format!("{:02}:{:02}:{:02} - CGI Info: {text}", t / 3600, t / 60 % 60, t % 60));
     }
 
     pub fn raw(&mut self, text: &str) {
@@ -117,14 +117,14 @@ mod tests {
 
     #[test]
     fn log_lines_look_like_moonlight_and_reach_the_file() {
-        let dir = std::env::temp_dir().join(format!("cloudpc-stream-android-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cgi-stream-android-log-{}", std::process::id()));
         let path = dir.join("logs").join("moonlight-stream.log");
         let mut log = Log::create(&path);
         for line in event_lines(&Event::Negotiated { width: 1280, height: 720, fps: 60, video_format: 0x100, bitrate_kbps: 8000 }, "MediaCodec") {
             log.line(&line);
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("00:00:00 - CloudPC Info: Video stream is 1280x720x60 (format 0x100)"), "{text}");
+        assert!(text.contains("00:00:00 - CGI Info: Video stream is 1280x720x60 (format 0x100)"), "{text}");
         assert!(text.contains("Video bitrate: 8000 kbps"));
         let _ = std::fs::remove_dir_all(dir);
     }

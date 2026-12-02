@@ -1,8 +1,8 @@
-//! C4: suara utuh dari encoder + packetizer host CloudPC (format kawat Sunshine) sampai PCM di client: nada 440 Hz
+//! C4: suara utuh dari encoder + packetizer host CGI (format kawat Sunshine) sampai PCM di client: nada 440 Hz
 //! keluar lagi sebagai 440 Hz, juga saat paket hilang (dipulihkan FEC atau ditebak Opus).
 
-use cloudpc_stream_client::audio::{AudioDepacketizer, OpusDecoder, CHANNELS, SAMPLE_RATE};
-use cloudpc_stream_host::audio::{AudioPacketizer, OpusEncoder};
+use cgi_stream_client::audio::{AudioDepacketizer, OpusDecoder, CHANNELS, SAMPLE_RATE};
+use cgi_stream_host::audio::{AudioPacketizer, OpusEncoder};
 
 const KEY: [u8; 16] = *b"kunci-suara-uji!";
 const KEY_ID: u32 = 77;
@@ -19,7 +19,7 @@ fn tone(frames: usize) -> Vec<f32> {
 }
 
 /// Kirim `frames` frame nada lewat host -> buang paket sesuai `drop` -> client; kembalikan PCM dan statistik.
-fn run(frames: usize, drop: impl Fn(usize) -> bool) -> (Vec<f32>, cloudpc_stream_client::audio::AudioStats) {
+fn run(frames: usize, drop: impl Fn(usize) -> bool) -> (Vec<f32>, cgi_stream_client::audio::AudioStats) {
     let pcm = tone(frames);
     let mut encoder = OpusEncoder::new().unwrap();
     let mut packetizer = AudioPacketizer::new(KEY, KEY_ID, 5);

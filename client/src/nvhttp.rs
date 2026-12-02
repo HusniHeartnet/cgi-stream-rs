@@ -1,4 +1,4 @@
-//! Fase C1. Percakapan HTTP/HTTPS dengan host GameStream (Sunshine atau host CloudPC Rust).
+//! Fase C1. Percakapan HTTP/HTTPS dengan host GameStream (Sunshine atau host CGI Rust).
 //!
 //! Rujukan: `moonlight-qt/app/backend/nvhttp.cpp`, `nvpairingmanager.cpp`. Beda penting dari Moonlight: client
 //! TIDAK mengingat alamat host. Setiap panggilan memakai persis alamat yang diberikan; host dikenali lewat `uniqueid`
@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use cloudpc_stream_common::crypto::{ecb_decrypt, ecb_encrypt, hex_decode, hex_encode, sha256, sign_sha256, ParsedCert};
-use cloudpc_stream_proto::pairing::derive_aes_key;
+use cgi_stream_common::crypto::{ecb_decrypt, ecb_encrypt, hex_decode, hex_encode, sha256, sign_sha256, ParsedCert};
+use cgi_stream_proto::pairing::derive_aes_key;
 use rand::RngCore;
 
 use crate::http::{self, tag, Tls};
@@ -27,7 +27,7 @@ pub struct HostAddr {
 
 impl HostAddr {
     pub fn parse(text: &str) -> Result<HostAddr, String> {
-        let (host, http_port) = http::split_host_port(text, cloudpc_stream_proto::ports::BASE_PORT)?;
+        let (host, http_port) = http::split_host_port(text, cgi_stream_proto::ports::BASE_PORT)?;
         Ok(HostAddr { host, http_port })
     }
 }
@@ -234,7 +234,7 @@ pub fn launch_with(addr: &HostAddr, store: &Store, app_title: &str, width: u32, 
     let key = random16();
     let key_id = rand::rngs::OsRng.next_u32();
     // continuousAudio=1: Sunshine mengirim hening saat tidak ada suara (tanpa itu aliran audio kosong sampai ada
-    // suara). Host CloudPC selalu mengirim hening; host lain mengabaikan parameter ini.
+    // suara). Host CGI selalu mengirim hening; host lain mengabaikan parameter ini.
     let query = launch_query(app.id, (width, height, fps), &key, key_id, extras);
     let verb = if resumed { "/resume" } else { "/launch" };
     let xml = https_get(addr, &info, &cert, store, verb, &query, LAUNCH_WAIT)?;
@@ -260,9 +260,9 @@ mod tests {
 
     #[test]
     fn serverinfo_and_applist_parsing() {
-        let xml = "<?xml version=\"1.0\"?><root status_code=\"200\"><hostname>CloudPC</hostname><appversion>7.1.431.-1</appversion><uniqueid>0F1E2D3C</uniqueid><HttpsPort>47984</HttpsPort><ServerCodecModeSupport>65793</ServerCodecModeSupport><currentgame>0</currentgame></root>";
+        let xml = "<?xml version=\"1.0\"?><root status_code=\"200\"><hostname>CGI</hostname><appversion>7.1.431.-1</appversion><uniqueid>0F1E2D3C</uniqueid><HttpsPort>47984</HttpsPort><ServerCodecModeSupport>65793</ServerCodecModeSupport><currentgame>0</currentgame></root>";
         let info = parse_serverinfo(xml).unwrap();
-        assert_eq!((info.hostname.as_str(), info.uniqueid.as_str(), info.https_port, info.codecs), ("CloudPC", "0F1E2D3C", 47984, 65793));
+        assert_eq!((info.hostname.as_str(), info.uniqueid.as_str(), info.https_port, info.codecs), ("CGI", "0F1E2D3C", 47984, 65793));
         assert!(parse_serverinfo("<root status_code=\"200\"><HttpsPort>1</HttpsPort></root>").is_err(), "tanpa uniqueid");
         assert!(parse_serverinfo("<root status_code=\"503\" status_message=\"sibuk\"></root>").unwrap_err().contains("sibuk"));
 

@@ -1,9 +1,9 @@
-//! Host streaming CloudPC: pengganti Sunshine yang kompatibel dengan client Moonlight.
+//! Host streaming CGI: pengganti Sunshine yang kompatibel dengan client Moonlight.
 //! Status per fase ada di `stream-rs/README.md`.
 
 pub mod audio;
 pub mod control;
-pub use cloudpc_stream_common::crypto;
+pub use cgi_stream_common::crypto;
 pub mod http;
 pub mod input;
 pub mod mic;

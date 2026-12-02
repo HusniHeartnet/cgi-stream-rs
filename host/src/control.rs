@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::input::{self as wire_input, InputEvent};
-use cloudpc_stream_proto::control::{packet_type, Origin};
+use cgi_stream_proto::input::{self as wire_input, InputEvent};
+use cgi_stream_proto::control::{packet_type, Origin};
 use rusty_enet as enet;
 
 use crate::input::{Action, Geometry, Injector, Translator};
@@ -32,7 +32,7 @@ pub(crate) enum Command {
     Terminate(Option<u32>),
 }
 
-pub use cloudpc_stream_common::secure::{open, seal, OpenError};
+pub use cgi_stream_common::secure::{open, seal, OpenError};
 
 /// Pesan kontrol yang harus ditindaklanjuti jalur video.
 fn video_request(kind: u16, payload: &[u8]) -> Option<VideoRequest> {
@@ -194,7 +194,7 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Comma
             let mut stream = host.stream.lock().unwrap();
             let Some(session) = stream.as_mut() else { continue };
             let Some(peer) = session.peer else { continue };
-            let payload = cloudpc_stream_proto::control::rumble_payload(u16::from(pad), u16::from(large) << 8, u16::from(small) << 8);
+            let payload = cgi_stream_proto::control::rumble_payload(u16::from(pad), u16::from(large) << 8, u16::from(small) << 8);
             let message = seal(&session.key, session.out_seq, Origin::Host, packet_type::RUMBLE_DATA, &payload);
             session.out_seq += 1;
             let _ = enet.peer_mut(enet::PeerID(peer)).send(0, &enet::Packet::reliable(message.as_slice()));
@@ -273,9 +273,9 @@ fn receive(host: &Host, peer: usize, packet: &[u8]) -> Option<Incoming> {
             if *count == 1 {
                 host.log(|| format!("kanal kontrol: pesan pertama tipe 0x{kind:04x} ({} byte)", payload.len()));
             }
-            if kind == cloudpc_stream_proto::mic::PACKET_TYPE {
+            if kind == cgi_stream_proto::mic::PACKET_TYPE {
                 // Hanya bila host memang menawarkan mikrofon; paket rusak dibuang tanpa mengganggu sesi.
-                let (sequence, opus) = cloudpc_stream_proto::mic::decode(&payload).ok().filter(|_| host.mic_enabled())?;
+                let (sequence, opus) = cgi_stream_proto::mic::decode(&payload).ok().filter(|_| host.mic_enabled())?;
                 return Some(Incoming::Mic(sequence, opus.to_vec()));
             }
             if kind != packet_type::INPUT_DATA {
@@ -302,7 +302,7 @@ fn receive(host: &Host, peer: usize, packet: &[u8]) -> Option<Incoming> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_proto::control::encode_message;
+    use cgi_stream_proto::control::encode_message;
 
     const KEY: [u8; 16] = [3; 16];
 

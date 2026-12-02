@@ -203,7 +203,7 @@ pub fn exit_when_parent_dies(parent_pid: u32) {
     });
 }
 
-/// Jalankan dan awasi host selamanya. `run_args`: argumen untuk `cloudpc-stream-host run`, tanpa kata `run`.
+/// Jalankan dan awasi host selamanya. `run_args`: argumen untuk `cgi-stream-host run`, tanpa kata `run`.
 pub fn supervise(state_dir: &Path, run_args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("jalur program tidak diketahui: {e}"))?;
     let system = is_system();
@@ -269,9 +269,9 @@ mod tests {
     #[test]
     fn arguments_are_quoted_like_windows_expects() {
         assert_eq!(quote_argument("run"), "run");
-        assert_eq!(quote_argument("C:\\CloudPC\\stream-host"), "C:\\CloudPC\\stream-host");
+        assert_eq!(quote_argument("C:\\CGI\\stream-host"), "C:\\CGI\\stream-host");
         assert_eq!(quote_argument(""), "\"\"");
-        assert_eq!(quote_argument("CloudPC Rust"), "\"CloudPC Rust\"");
+        assert_eq!(quote_argument("CGI Rust"), "\"CGI Rust\"");
         assert_eq!(quote_argument("C:\\Program Files\\x\\"), "\"C:\\Program Files\\x\\\\\"", "garis miring di akhir digandakan");
         assert_eq!(quote_argument("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote_argument("a\\\"b c"), "\"a\\\\\\\"b c\"");

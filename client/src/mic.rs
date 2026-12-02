@@ -1,4 +1,4 @@
-//! Mikrofon pemain -> host (ekstensi CloudPC, lihat `proto::mic`): rekam -> frame 20 ms mono -> Opus -> antrean yang
+//! Mikrofon pemain -> host (ekstensi CGI, lihat `proto::mic`): rekam -> frame 20 ms mono -> Opus -> antrean yang
 //! diambil loop sesi dan dikirim lewat kanal kontrol.
 //!
 //! Privasi: mikrofon hanya direkam bila pemain memintanya (`--microphone`), bisa dibisukan kapan saja
@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_common::voice::{test_tone, VoiceEncoder};
-use cloudpc_stream_proto::mic::{FRAME_MS, FRAME_SAMPLES};
+use cgi_stream_common::voice::{test_tone, VoiceEncoder};
+use cgi_stream_proto::mic::{FRAME_MS, FRAME_SAMPLES};
 
 /// Paling banyak segini paket menunggu dikirim (200 ms). Lebih dari itu berarti loop sesi tertahan: yang lama dibuang,
 /// karena suara basi lebih mengganggu daripada suara terpotong.
@@ -212,7 +212,7 @@ mod capture {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-    use cloudpc_stream_proto::mic::SAMPLE_RATE;
+    use cgi_stream_proto::mic::SAMPLE_RATE;
 
     use super::{Framer, Shared, MUTED};
 
@@ -388,7 +388,7 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_common::voice::{tone_purity, VoiceDecoder};
+    use cgi_stream_common::voice::{tone_purity, VoiceDecoder};
 
     #[test]
     fn framer_cuts_exact_twenty_millisecond_packets_from_odd_chunks() {

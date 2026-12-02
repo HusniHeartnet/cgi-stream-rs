@@ -1,5 +1,5 @@
-// Client streaming CloudPC untuk Android. GPL-3.0-only (lihat LICENSE di akar repo stream-rs).
-package id.cloudpc.stream
+// Client streaming CGI untuk Android. GPL-3.0-only (lihat LICENSE di akar repo stream-rs).
+package id.cloudgamingindonesia.stream
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -70,8 +70,8 @@ import kotlin.math.roundToInt
  *   `gesture.rs`. Di atasnya ada stik layar (`overlay.rs`): tata letak Gamepad atau Minecraft, bisa diatur pemain.
  * - Gamepad dan keyboard fisik diteruskan apa adanya; mouse fisik ditangkap setelah diklik di layar.
  * - Layar ini ditutup begitu ditinggalkan (menu "Perkecil", tombol kembali, Home, layar dikunci). Sesi di PC tidak ikut
- *   berakhir: aplikasi CloudPC menampilkan "Sambung lagi". Dulu layar ini tetap di atas aplikasi, sehingga membuka
- *   CloudPC lagi langsung jatuh ke sini dan menyambung ulang (pemain tidak bisa kembali ke aplikasi).
+ *   berakhir: aplikasi CGI menampilkan "Sambung lagi". Dulu layar ini tetap di atas aplikasi, sehingga membuka
+ *   CGI lagi langsung jatuh ke sini dan menyambung ulang (pemain tidak bisa kembali ke aplikasi).
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDeviceListener, SensorEventListener {
     companion object {
@@ -84,7 +84,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
         const val EXTRA_CODEC = "codec"
         const val EXTRA_LOG_PATH = "logPath"
 
-        /** Layar stream sedang ada (dibaca aplikasi CloudPC untuk tahu apakah stream masih terbuka). */
+        /** Layar stream sedang ada (dibaca aplikasi CGI untuk tahu apakah stream masih terbuka). */
         @Volatile
         var running = false
             private set
@@ -437,7 +437,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
 
     /**
      * Layar ditinggalkan (Home, pindah aplikasi, layar dikunci): tutup layar ini, jangan tertinggal di atas aplikasi.
-     * Dengan begitu membuka CloudPC lagi menampilkan aplikasinya ("Sambung lagi" / "Akhiri sesi"), bukan langsung
+     * Dengan begitu membuka CGI lagi menampilkan aplikasinya ("Sambung lagi" / "Akhiri sesi"), bukan langsung
      * menyambung ulang. Menu dan dialog milik layar ini tidak memicu onStop.
      */
     override fun onStop() {
@@ -461,7 +461,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
 
     private fun confirmClose() {
         AlertDialog.Builder(this)
-            .setMessage("Kembali ke aplikasi CloudPC? Sesi tetap berjalan dan kuota tetap terpakai. Dari aplikasi kamu bisa menyambung lagi atau mengakhiri sesi.")
+            .setMessage("Kembali ke aplikasi CGI? Sesi tetap berjalan dan kuota tetap terpakai. Dari aplikasi kamu bisa menyambung lagi atau mengakhiri sesi.")
             .setPositiveButton("Kembali ke aplikasi") { _, _ -> finish() }
             .setNegativeButton("Batal", null)
             .setOnDismissListener { hideSystemBars() }
@@ -828,7 +828,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
     /** Mode atur: kembali ke bawaan membuang juga tombol buatan pemain di profil ini, jadi ditanya dulu. */
     private fun confirmReset() {
         AlertDialog.Builder(this)
-            .setMessage("Kembalikan semua tombol di profil ini ke bawaan CloudPC? Posisi, ukuran, dan tombol yang kamu tambah sendiri di profil ini akan hilang.")
+            .setMessage("Kembalikan semua tombol di profil ini ke bawaan CGI? Posisi, ukuran, dan tombol yang kamu tambah sendiri di profil ini akan hilang.")
             .setPositiveButton("Kembalikan") { _, _ -> editAction(4) }
             .setNegativeButton("Batal", null)
             .setOnDismissListener { hideSystemBars() }

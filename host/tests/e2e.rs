@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_host::control::{self, OpenError, TERMINATION_CLOSED};
-use cloudpc_stream_host::input::{Action, PadState};
-use cloudpc_stream_host::crypto::{ecb_decrypt, ecb_encrypt, hex_decode, hex_encode, sha256, sign_sha256, ParsedCert};
-use cloudpc_stream_host::nvhttp::{self, Host, HostConfig};
-use cloudpc_stream_host::rtsp;
-use cloudpc_stream_host::state::{request_stop, write_pin, Identity, Store};
-use cloudpc_stream_proto::control::{packet_type, Origin};
-use cloudpc_stream_proto::input as wire_input;
-use cloudpc_stream_proto::pairing::derive_aes_key;
-use cloudpc_stream_proto::rtsp::{sdp_attributes, Request, Response};
+use cgi_stream_host::control::{self, OpenError, TERMINATION_CLOSED};
+use cgi_stream_host::input::{Action, PadState};
+use cgi_stream_host::crypto::{ecb_decrypt, ecb_encrypt, hex_decode, hex_encode, sha256, sign_sha256, ParsedCert};
+use cgi_stream_host::nvhttp::{self, Host, HostConfig};
+use cgi_stream_host::rtsp;
+use cgi_stream_host::state::{request_stop, write_pin, Identity, Store};
+use cgi_stream_proto::control::{packet_type, Origin};
+use cgi_stream_proto::input as wire_input;
+use cgi_stream_proto::pairing::derive_aes_key;
+use cgi_stream_proto::rtsp::{sdp_attributes, Request, Response};
 use rusty_enet as enet;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -183,10 +183,10 @@ fn correct_pin_pairs_and_unlocks_https() {
     let before = https_get(&rig, &rig.client, &format!("/serverinfo?{UID}"));
     assert_eq!((before.0, status_code(&before.1).as_str()), (200, "401"), "sebelum pairing HTTPS ditolak lewat XML seperti Sunshine: {}", before.1);
 
-    write_pin(rig.state.path(), "4821", "cloudpc-uji").unwrap();
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
     let outcome = pair_as_moonlight(&rig, "4821");
     assert!(outcome.host_proved_pin && outcome.paired);
-    assert_eq!(rig.host.paired_names(), ["cloudpc-uji"]);
+    assert_eq!(rig.host.paired_names(), ["cgi-uji"]);
 
     let (status, xml) = https_get(&rig, &rig.client, &format!("/pair?{UID}&phrase=pairchallenge"));
     assert_eq!((status, tag(&xml, "paired").as_deref()), (200, Some("1")));
@@ -205,7 +205,7 @@ fn correct_pin_pairs_and_unlocks_https() {
 #[test]
 fn wrong_pin_is_detected_by_both_sides_and_nothing_is_stored() {
     let rig = rig(Duration::from_secs(5));
-    write_pin(rig.state.path(), "4821", "cloudpc-uji").unwrap();
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
     let outcome = pair_as_moonlight(&rig, "0000");
     assert!(!outcome.host_proved_pin, "klien harus melihat host tidak memakai PIN yang sama");
     assert!(!outcome.paired, "host tidak boleh menerima klien dengan PIN salah");
@@ -273,14 +273,14 @@ fn out_of_order_and_malformed_requests_are_rejected() {
 fn retry_after_pairing_abandoned_midway_is_not_blocked() {
     let rig = rig(Duration::from_secs(5));
     let cert_hex = hex_encode(rig.client.cert_pem.as_bytes());
-    write_pin(rig.state.path(), "1111", "cloudpc-putus").unwrap();
+    write_pin(rig.state.path(), "1111", "cgi-putus").unwrap();
     let (_, xml) = http_get(&rig, &format!("/pair?{UID}&phrase=getservercert&salt={}&clientcert={cert_hex}", hex_encode(&[3u8; 16])));
     assert_eq!(tag(&xml, "paired").as_deref(), Some("1"));
     // ... client hilang di sini. Percobaan baru dengan PIN baru:
-    write_pin(rig.state.path(), "4821", "cloudpc-uji").unwrap();
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
     let outcome = pair_as_moonlight(&rig, "4821");
     assert!(outcome.host_proved_pin && outcome.paired);
-    assert_eq!(rig.host.paired_names(), vec!["cloudpc-uji".to_string()]);
+    assert_eq!(rig.host.paired_names(), vec!["cgi-uji".to_string()]);
 }
 
 /// Pairing yang masih menunggu PIN tetap menolak percobaan kedua (seperti Sunshine), supaya PIN tidak direbut.
@@ -302,7 +302,7 @@ fn second_pairing_while_first_waits_for_pin_is_refused() {
 #[test]
 fn stranger_certificate_stays_locked_out_after_someone_else_pairs() {
     let rig = rig(Duration::from_secs(5));
-    write_pin(rig.state.path(), "4821", "cloudpc-uji").unwrap();
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
     assert!(pair_as_moonlight(&rig, "4821").paired);
 
     let other_dir = tempfile::tempdir().unwrap();
@@ -320,7 +320,7 @@ const KEY: [u8; 16] = [0x42; 16];
 
 fn paired_rig() -> Rig {
     let rig = rig(Duration::from_secs(5));
-    write_pin(rig.state.path(), "4821", "cloudpc-uji").unwrap();
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
     assert!(pair_as_moonlight(&rig, "4821").paired);
     rig
 }
@@ -441,7 +441,7 @@ fn full_session_launch_rtsp_control_and_cancel() {
     let connect_data = rtsp_handshake(&rig);
 
     let snapshot = rig.host.stream_snapshot().expect("ANNOUNCE membuat sesi stream");
-    assert_eq!((snapshot.client_name.as_str(), snapshot.control_connected), ("cloudpc-uji", false));
+    assert_eq!((snapshot.client_name.as_str(), snapshot.control_connected), ("cgi-uji", false));
     assert_eq!((snapshot.config.width, snapshot.config.height, snapshot.config.fps, snapshot.config.video_format), (1920, 1080, 60, 1));
 
     let mut client = ControlClient::connect(&rig, connect_data);
@@ -664,8 +664,8 @@ fn unpairing_from_another_process_locks_the_device_out_and_ends_its_session() {
     assert!(client.wait_connected());
     assert_eq!(https_get(&rig, &rig.client, &format!("/serverinfo?{UID}")).0, 200);
 
-    // Yang dilakukan `cloudpc-stream-host unpair --prefix cloudpc-`: membuka folder state yang sama dan menulisnya.
-    let removed = Store::load(rig.state.path()).unwrap().remove_clients(|name| name.starts_with("cloudpc-")).unwrap();
+    // Yang dilakukan `cgi-stream-host unpair --prefix cgi-`: membuka folder state yang sama dan menulisnya.
+    let removed = Store::load(rig.state.path()).unwrap().remove_clients(|name| name.starts_with("cgi-")).unwrap();
     assert_eq!(removed, 1);
 
     let mut terminated = false;
@@ -695,7 +695,7 @@ fn stop_request_ends_the_session_but_keeps_the_pairing() {
     request_stop(rig.state.path()).unwrap();
     assert!(client.pump(Duration::from_secs(5), |e| matches!(e, Some(enet::EventNoRef::Disconnect { .. }))));
     assert!(rig.host.stream_snapshot().is_none());
-    assert_eq!(rig.host.paired_names(), ["cloudpc-uji"]);
+    assert_eq!(rig.host.paired_names(), ["cgi-uji"]);
     assert_eq!(https_get(&rig, &rig.client, &format!("/serverinfo?{UID}")).0, 200);
     // Sesi baru bisa langsung dimulai lagi.
     assert!(launch(&rig).starts_with("rtspenc://"));

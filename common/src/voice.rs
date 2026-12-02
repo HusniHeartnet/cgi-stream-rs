@@ -1,7 +1,7 @@
-//! Codec suara mikrofon (ekstensi CloudPC, lihat `proto::mic`): Opus mono 48 kHz, frame 20 ms, mode suara, dengan
+//! Codec suara mikrofon (ekstensi CGI, lihat `proto::mic`): Opus mono 48 kHz, frame 20 ms, mode suara, dengan
 //! FEC di dalam aliran. Encoder dipakai client, decoder dipakai host; keduanya di sini supaya diuji berpasangan.
 
-use cloudpc_stream_proto::mic::{FRAME_SAMPLES, MAX_OPUS, SAMPLE_RATE};
+use cgi_stream_proto::mic::{FRAME_SAMPLES, MAX_OPUS, SAMPLE_RATE};
 
 /// 32 kbit/dtk: suara jernih untuk voice chat, dan masih ada ruang untuk salinan FEC.
 const BITRATE: i32 = 32_000;

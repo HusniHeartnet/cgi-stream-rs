@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::control::{client_feature, encryption};
+use cgi_stream_proto::control::{client_feature, encryption};
 
 /// Sesi peluncuran yang belum diklaim kanal kontrol dibuang setelah ini (bawaan `ping_timeout` Sunshine).
 pub const LAUNCH_TTL: Duration = Duration::from_secs(10);

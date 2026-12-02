@@ -1,10 +1,10 @@
-//! Mikrofon pemain -> host. EKSTENSI CloudPC: protokol GameStream (Sunshine/Moonlight) tidak punya saluran mikrofon.
+//! Mikrofon pemain -> host. EKSTENSI CGI: protokol GameStream (Sunshine/Moonlight) tidak punya saluran mikrofon.
 //!
 //! Suara mikrofon dikirim client sebagai pesan kontrol `MIC_DATA` (terenkripsi AES-GCM seperti pesan kontrol lain),
 //! lewat kanal ENet sendiri dan TIDAK dijamin sampai (suara yang terlambat lebih buruk daripada suara yang hilang).
 //! Jadi tidak ada port baru: yang sudah menembus NAT/VPS untuk kanal kontrol otomatis membawa mikrofon juga.
 //!
-//! Host yang punya keluaran mikrofon menyatakannya di DESCRIBE (`a=x-cloudpc-mic:1`); client hanya mengirim ke host
+//! Host yang punya keluaran mikrofon menyatakannya di DESCRIBE (`a=x-cgi-mic:1`); client hanya mengirim ke host
 //! yang menyatakannya, jadi Sunshine asli tidak pernah menerima pesan yang tidak dikenalnya.
 //!
 //! Isi pesan: `[nomor urut u16 LE][satu paket Opus]`. Opus mono 48 kHz, frame 20 ms, dengan FEC di dalam aliran
@@ -15,7 +15,7 @@ use crate::{need, u16_le, WireError};
 /// Tipe pesan kontrol (client -> host). Di luar rentang ekstensi Sunshine (0x5500..=0x5504).
 pub const PACKET_TYPE: u16 = 0x5580;
 /// Atribut SDP di DESCRIBE host; nilainya versi format (sekarang 1).
-pub const SDP_ATTRIBUTE: &str = "x-cloudpc-mic";
+pub const SDP_ATTRIBUTE: &str = "x-cgi-mic";
 pub const VERSION: u32 = 1;
 /// Kanal ENet khusus mikrofon (Moonlight membuka 0x30 kanal; yang ini tidak dipakai jenis input mana pun).
 pub const ENET_CHANNEL: u8 = 0x2F;

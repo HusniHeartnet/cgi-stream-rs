@@ -1,9 +1,9 @@
-//! C2: depacketizer client melawan packetizer host CloudPC (format kawat sama dengan Sunshine): frame utuh kembali
+//! C2: depacketizer client melawan packetizer host CGI (format kawat sama dengan Sunshine): frame utuh kembali
 //! persis, shard hilang dipulihkan dari paritas, frame yang tidak bisa dipulihkan dilaporkan.
 
-use cloudpc_stream_client::video::depacketize::{Depacketizer, Output, VideoFrame};
-use cloudpc_stream_host::video::packetize::{Frame, Packetizer};
-use cloudpc_stream_proto::video::FrameType;
+use cgi_stream_client::video::depacketize::{Depacketizer, Output, VideoFrame};
+use cgi_stream_host::video::packetize::{Frame, Packetizer};
+use cgi_stream_proto::video::FrameType;
 
 const PACKET_SIZE: u32 = 1392;
 const KEY: [u8; 16] = *b"kunci-uji-c2-vid";

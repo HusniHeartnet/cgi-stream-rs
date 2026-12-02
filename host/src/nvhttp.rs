@@ -4,7 +4,7 @@
 //! `/cancel`. `Host` di sini juga memegang keadaan sesi yang dipakai `rtsp` dan `control`.
 //!
 //! Beda dari Sunshine: tanpa Web UI/port admin. PIN dititipkan lewat file sekali pakai di folder state
-//! (`cloudpc-stream-host pin`), yang nanti ditulis agent CloudPC.
+//! (`cgi-stream-host pin`), yang nanti ditulis agent CGI.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::pairing::derive_aes_key;
-use cloudpc_stream_proto::ports::Ports;
+use cgi_stream_proto::pairing::derive_aes_key;
+use cgi_stream_proto::ports::Ports;
 use rand::RngCore;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 

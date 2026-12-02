@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::audio::{audio_iv, fec_parity, AudioFecHeader, DATA_SHARDS, FEC_HEADER_SIZE, PACKET_TYPE_AUDIO, PACKET_TYPE_FEC};
-use cloudpc_stream_proto::rtp::{RtpHeader, RTP_HEADER_SIZE, RTP_VERSION_2};
+use cgi_stream_proto::audio::{audio_iv, fec_parity, AudioFecHeader, DATA_SHARDS, FEC_HEADER_SIZE, PACKET_TYPE_AUDIO, PACKET_TYPE_FEC};
+use cgi_stream_proto::rtp::{RtpHeader, RTP_HEADER_SIZE, RTP_VERSION_2};
 
 use crate::crypto::cbc_encrypt;
 use crate::nvhttp::Host;
@@ -376,8 +376,8 @@ fn stream(host: &Host, socket: &UdpSocket, target: &Target) -> Result<(), String
 mod tests {
     use super::*;
     use crate::crypto::cbc_decrypt;
-    use cloudpc_stream_proto::audio::FEC_PARITY_MATRIX;
-    use cloudpc_stream_proto::fec::{gf_inv, gf_mul};
+    use cgi_stream_proto::audio::FEC_PARITY_MATRIX;
+    use cgi_stream_proto::fec::{gf_inv, gf_mul};
 
     const KEY: [u8; 16] = [0x21; 16];
 

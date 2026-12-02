@@ -1,7 +1,7 @@
 //! Fase C4. Tangkap keyboard/mouse/gamepad dari jendela stream lalu kirim lewat kanal kontrol.
 //!
 //! Rujukan: `moonlight-common-c/src/InputStream.c`, `moonlight-qt/app/streaming/input/*`; paket di
-//! `cloudpc_stream_proto::input`. Perilaku mengikuti Moonlight:
+//! `cgi_stream_proto::input`. Perilaku mengikuti Moonlight:
 //! - Keyboard lewat hook keyboard tingkat rendah selama jendela stream di depan, supaya Alt+Tab, tombol Windows, dll.
 //!   bisa diteruskan ke host saat layar penuh (`--capture-system-keys fullscreen`). Ulangan tombol tidak dikirim
 //!   (host mengulang sendiri).
@@ -12,7 +12,7 @@
 //!   dan saat jendela kehilangan fokus.
 //! - Gamepad lewat XInput (sampai 4).
 
-use cloudpc_stream_proto::input as wire;
+use cgi_stream_proto::input as wire;
 
 /// Kanal ENet per jenis input (`CTRL_CHANNEL_*` di moonlight-common-c).
 pub mod channel {
@@ -47,7 +47,7 @@ pub enum Shortcut {
     Paste,
     ToggleSystemKeys,
     ToggleStats,
-    /// Bisukan/nyalakan mikrofon (ekstensi CloudPC; tidak ada di Moonlight).
+    /// Bisukan/nyalakan mikrofon (ekstensi CGI; tidak ada di Moonlight).
     ToggleMic,
 }
 

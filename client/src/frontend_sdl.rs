@@ -19,7 +19,7 @@ use crate::session::{AudioSink, VideoSink};
 use crate::video::depacketize::VideoFrame;
 use crate::video::ff::{ffmpeg_version, CpuDecoder, CpuPicture};
 use crate::video::DisplayReport;
-use cloudpc_stream_proto::input as wire;
+use cgi_stream_proto::input as wire;
 
 /// Kapan tombol sistem (Cmd+Tab, Alt+Tab, tombol Windows) diteruskan ke host lewat keyboard grab SDL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,7 @@ enum Message {
     Frame(VideoFrame, Instant),
     Status(String, Option<String>),
     Rumble(u16, u16, u16),
+    Raise,
 }
 
 /// Sisi sesi: dipegang thread jaringan.
@@ -81,6 +82,9 @@ impl VideoSink for SdlSink {
     }
     fn status(&mut self, network: String, warning: Option<String>) {
         let _ = self.tx.send(Message::Status(network, warning));
+    }
+    fn raise(&mut self) {
+        let _ = self.tx.send(Message::Raise);
     }
     fn hardware_codecs(&self) -> Option<Vec<Codec>> {
         // "auto" memilih HEVC hanya bila mesin ini bisa mendecodenya di hardware (selain itu H.264 di CPU).
@@ -517,6 +521,9 @@ pub fn run<R: Send + 'static>(options: SdlOptions, session: impl FnOnce(SdlSink,
                         closed.store(true, Ordering::SeqCst);
                     }
                 },
+                Message::Raise => unsafe {
+                    (s.raise_window)(window.window);
+                },
                 Message::Status(text, alert) => {
                     network = text;
                     warning = alert;
@@ -594,7 +601,7 @@ fn flush_motion(input: &mut Input) {
     }
 }
 
-/// Uji mandiri tanpa host (`cloudpc-stream-client self-test`): buka jendela SDL, tampilkan pola uji NV12 bergerak dengan
+/// Uji mandiri tanpa host (`cgi-stream-client self-test`): buka jendela SDL, tampilkan pola uji NV12 bergerak dengan
 /// overlay, putar nada 440 Hz, selama `seconds`. Mengembalikan nama renderer dan jumlah frame yang tampil.
 pub fn self_test(seconds: u64) -> Result<(String, u64), String> {
     let s = sdl::load()?;
@@ -603,7 +610,7 @@ pub fn self_test(seconds: u64) -> Result<(String, u64), String> {
             return Err(format!("SDL gagal dimulai: {}", s.error()));
         }
     }
-    let raw = unsafe { (s.create_window)(c"CloudPC".as_ptr(), 960, 540, sdl::WINDOW_RESIZABLE | sdl::WINDOW_HIGH_PIXEL_DENSITY) };
+    let raw = unsafe { (s.create_window)(c"Cloud Gaming Indonesia".as_ptr(), 960, 540, sdl::WINDOW_RESIZABLE | sdl::WINDOW_HIGH_PIXEL_DENSITY) };
     if raw.is_null() {
         return Err(format!("jendela SDL: {}", s.error()));
     }
@@ -644,7 +651,7 @@ pub fn self_test(seconds: u64) -> Result<(String, u64), String> {
             *v = if (row / 20 + col / 20) % 2 == 0 { 90 } else { 170 };
         }
         let picture = CpuPicture { width: w, height: h, nv12, bt601: false, full_range: false };
-        window.present(&picture, Some("Uji mandiri CloudPC\nGambar + suara 440 Hz\nRenderer SDL"), Some("Ini hanya uji"))?;
+        window.present(&picture, Some("Uji mandiri CGI\nGambar + suara 440 Hz\nRenderer SDL"), Some("Ini hanya uji"))?;
         presented += 1;
         std::thread::sleep(Duration::from_millis(16));
     }

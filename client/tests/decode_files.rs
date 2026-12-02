@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use cloudpc_stream_client::rtsp::Codec;
-use cloudpc_stream_client::video::ff::decode_file;
+use cgi_stream_client::rtsp::Codec;
+use cgi_stream_client::video::ff::decode_file;
 
 fn clip(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join(name)
@@ -31,6 +31,6 @@ fn videotoolbox_decodes_h264_and_hevc() {
     }
     // AV1 hardware hanya di chip M3 ke atas; di Mac lain (atau bila hardware gagal di frame pertama) otomatis dav1d.
     let av1 = decode_file(&clip("testsrc.obu"), Codec::Av1, true).unwrap();
-    eprintln!("AV1: {av1:?}, VideoToolbox mengaku mendukung: {:?}", cloudpc_stream_client::video::ff::hardware_codecs());
+    eprintln!("AV1: {av1:?}, VideoToolbox mengaku mendukung: {:?}", cgi_stream_client::video::ff::hardware_codecs());
     assert_eq!((av1.frames, av1.errors), (30, 0), "{av1:?}");
 }

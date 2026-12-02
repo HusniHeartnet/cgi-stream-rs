@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use cloudpc_stream_common::identity::write_atomic;
+use cgi_stream_common::identity::write_atomic;
 
 use crate::crypto::ParsedCert;
 
@@ -26,7 +26,7 @@ pub fn unix_now() -> u64 {
 }
 
 
-pub use cloudpc_stream_common::identity::Identity;
+pub use cgi_stream_common::identity::Identity;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
@@ -86,7 +86,7 @@ impl Store {
         Ok(store)
     }
 
-    /// Baca ulang bila `state.json` diubah proses lain (mis. `cloudpc-stream-host unpair` dari agent).
+    /// Baca ulang bila `state.json` diubah proses lain (mis. `cgi-stream-host unpair` dari agent).
     /// Mengembalikan `true` bila isi di memori berganti. File yang sedang rusak diabaikan (isi lama dipertahankan).
     pub fn refresh(&mut self) -> bool {
         let now = stamp_of(&self.path);
@@ -173,7 +173,7 @@ fn new_uniqueid() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPin {
     pub pin: String,
-    /// Nama perangkat yang dicatat bila pairing berhasil (agent memakai awalan `cloudpc-`).
+    /// Nama perangkat yang dicatat bila pairing berhasil (agent memakai awalan `cgi-`).
     pub name: String,
     pub created: u64,
 }
@@ -221,14 +221,14 @@ mod tests {
         let identity = Identity::load_or_create(dir.path()).unwrap();
         // "Host": memegang store di memori. "Agent": proses lain yang membuka folder yang sama.
         let mut host = Store::load(dir.path()).unwrap();
-        host.add_client("cloudpc-a", &identity.cert_pem, &identity.cert.der).unwrap();
+        host.add_client("cgi-a", &identity.cert_pem, &identity.cert.der).unwrap();
         assert!(!host.refresh(), "tulisan sendiri bukan perubahan dari luar");
 
         let mut agent = Store::load(dir.path()).unwrap();
-        assert_eq!(agent.remove_clients(|n| n.starts_with("cloudpc-")).unwrap(), 1);
+        assert_eq!(agent.remove_clients(|n| n.starts_with("cgi-")).unwrap(), 1);
         assert!(host.refresh(), "pencabutan oleh proses lain harus terlihat");
         assert!(!host.is_paired(&identity.cert.der));
-        assert_eq!(agent.remove_clients(|n| n.starts_with("cloudpc-")).unwrap(), 0);
+        assert_eq!(agent.remove_clients(|n| n.starts_with("cgi-")).unwrap(), 0);
 
         // Host menambah perangkat setelah agent mencabut yang lain: pencabutan itu tidak boleh hidup lagi.
         let other_dir = tempfile::tempdir().unwrap();
@@ -237,9 +237,9 @@ mod tests {
         stale.add_client("hp-pemilik", &identity.cert_pem, &identity.cert.der).unwrap();
         agent.refresh();
         agent.remove_clients(|n| n == "hp-pemilik").unwrap();
-        host.add_client("cloudpc-b", &other.cert_pem, &other.cert.der).unwrap();
+        host.add_client("cgi-b", &other.cert_pem, &other.cert.der).unwrap();
         let names: Vec<String> = Store::load(dir.path()).unwrap().clients().iter().map(|c| c.name.clone()).collect();
-        assert_eq!(names, ["cloudpc-b"]);
+        assert_eq!(names, ["cgi-b"]);
     }
 
     #[test]
@@ -270,9 +270,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(write_pin(dir.path(), "12a4", "x").is_err());
         assert!(write_pin(dir.path(), "12345", "x").is_err());
-        write_pin(dir.path(), "1234", "cloudpc-uji").unwrap();
+        write_pin(dir.path(), "1234", "cgi-uji").unwrap();
         let pin = take_pin(dir.path()).unwrap();
-        assert_eq!((pin.pin.as_str(), pin.name.as_str()), ("1234", "cloudpc-uji"));
+        assert_eq!((pin.pin.as_str(), pin.name.as_str()), ("1234", "cgi-uji"));
         assert_eq!(take_pin(dir.path()), None, "PIN tidak boleh bisa dipakai dua kali");
     }
 
@@ -305,11 +305,11 @@ mod tests {
         let identity = Identity::load_or_create(dir.path()).unwrap();
         let mut store = Store::load(dir.path()).unwrap();
         assert!(!store.is_paired(&identity.cert.der));
-        store.add_client("cloudpc-a", &identity.cert_pem, &identity.cert.der).unwrap();
-        store.add_client("cloudpc-b", &identity.cert_pem, &identity.cert.der).unwrap();
+        store.add_client("cgi-a", &identity.cert_pem, &identity.cert.der).unwrap();
+        store.add_client("cgi-b", &identity.cert_pem, &identity.cert.der).unwrap();
 
         let reloaded = Store::load(dir.path()).unwrap();
         assert!(reloaded.is_paired(&identity.cert.der));
-        assert_eq!(reloaded.clients().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["cloudpc-b"]);
+        assert_eq!(reloaded.clients().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["cgi-b"]);
     }
 }

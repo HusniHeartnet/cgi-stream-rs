@@ -7,7 +7,7 @@
 
 use std::ffi::{c_char, c_void, CStr};
 
-use cloudpc_stream_proto::input as wire;
+use cgi_stream_proto::input as wire;
 
 use crate::input::{channel, InputPacket};
 

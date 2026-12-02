@@ -1,10 +1,10 @@
-# CloudPC Stream (Rust)
+# Cloud Gaming Indonesia Stream (Rust)
 
 Host dan client streaming game/desktop yang ditulis ulang dalam Rust, **kompatibel dengan protokol GameStream**
 (Sunshine / Moonlight). Host bisa dipakai dengan client Moonlight biasa, dan client bisa dipakai dengan host Sunshine.
 
 *English: a Rust re-implementation of a GameStream host (Sunshine-compatible) and client (Moonlight-compatible) for
-Windows, with a macOS client. Licensed GPL-3.0. Built for CloudPC, a cloud gaming service in Indonesia.*
+Windows, with a macOS client. Licensed GPL-3.0. Built for Cloud Gaming Indonesia, a cloud gaming service in Indonesia.*
 
 ## Isi
 
@@ -14,7 +14,7 @@ Windows, with a macOS client. Licensed GPL-3.0. Built for CloudPC, a cloud gamin
 | `common` | Kripto, identitas sertifikat, mode streaming Windows (timer, prioritas, Wi-Fi, MMCSS) |
 | `host` | Host Windows: pairing PIN, RTSP, kanal kontrol ENet, tangkap layar (Desktop Duplication) -> NVENC (H.264/HEVC/AV1), audio WASAPI -> Opus, input SendInput + gamepad ViGEm, pengawas sebagai SYSTEM |
 | `client` | Client Windows/macOS: decode FFmpeg (D3D11VA/VideoToolbox, AV1 lewat dav1d), tampil D3D11/SDL3, audio Opus, keyboard/mouse/gamepad (XInput/SDL3), getar, statistik |
-| `android` | Client Android: pustaka JNI `libcloudpc_stream.so` (decode NDK MediaCodec langsung ke Surface, suara AAudio, layar sentuh sebagai trackpad, stik layar yang bisa diatur dengan profil Gamepad / Minecraft / Deadlock, bidik gyro) + layar stream Kotlin di `android/kotlin` |
+| `android` | Client Android: pustaka JNI `libcgi_stream.so` (decode NDK MediaCodec langsung ke Surface, suara AAudio, layar sentuh sebagai trackpad, stik layar yang bisa diatur dengan profil Gamepad / Minecraft / Deadlock, bidik gyro) + layar stream Kotlin di `android/kotlin` |
 
 Semua aliran wajib terenkripsi (RTSP, kontrol, video, audio), tanpa pengecualian LAN.
 
@@ -25,8 +25,8 @@ set `FFMPEG_DIR`); host butuh GPU NVIDIA (NVENC) dan driver NVIDIA.
 
 ```
 cargo test --workspace
-cargo build --release -p cloudpc-stream-host
-cargo build --release -p cloudpc-stream-client
+cargo build --release -p cgi-stream-host
+cargo build --release -p cgi-stream-client
 ```
 
 FFmpeg ramping (hanya decoder yang dipakai, LGPL) dan build macOS: lihat `ci/ffmpeg-slim.yml` dan `ci/stream-rs-mac.yml`.
@@ -34,11 +34,11 @@ FFmpeg ramping (hanya decoder yang dipakai, LGPL) dan build macOS: lihat `ci/ffm
 Android (butuh NDK dan `cargo-ndk`; tidak butuh FFmpeg maupun SDL, minimal Android 8.0):
 
 ```
-cargo test -p cloudpc-stream-android                       # logika murni: gestur, stik layar, gyro
-cargo ndk -t arm64-v8a -P 26 build -p cloudpc-stream-android --release
+cargo test -p cgi-stream-android                       # logika murni: gestur, stik layar, gyro
+cargo ndk -t arm64-v8a -P 26 build -p cgi-stream-android --release
 ```
 
-Pustaka itu dipakai aplikasi CloudPC untuk Android (sumbernya di https://github.com/HusniHeartnet/cloudpc-app), yang
+Pustaka itu dipakai aplikasi Cloud Gaming Indonesia untuk Android (sumbernya di https://github.com/HusniHeartnet/cgi-app), yang
 mengompilasi `android/kotlin` langsung dari repo ini.
 
 ## Pemakaian singkat
@@ -46,8 +46,8 @@ mengompilasi `android/kotlin` langsung dari repo ini.
 ```
 cloudpc-stream-host run --state <folder> [--bind 0.0.0.0]
 cloudpc-stream-host pin 1234 --state <folder>          # titipkan PIN untuk pairing berikutnya
-cloudpc-stream-client pair <host> --pin 1234
-cloudpc-stream-client stream <host> Desktop --resolution 1920x1080 --fps 60 --bitrate 20000
+cgi-stream-client pair <host> --pin 1234
+cgi-stream-client stream <host> Desktop --resolution 1920x1080 --fps 60 --bitrate 20000
 ```
 
 Argumen client mengikuti Moonlight (`moonlight-qt`), jadi bisa menggantikan Moonlight di aplikasi yang memanggilnya.
@@ -55,7 +55,7 @@ Argumen client mengikuti Moonlight (`moonlight-qt`), jadi bisa menggantikan Moon
 ## Mikrofon (ekstensi di luar GameStream)
 
 Host yang dijalankan dengan `--mic` menerima suara mikrofon dari client (`stream ... --microphone`): Opus mono 48 kHz
-dalam pesan kontrol terenkripsi (`proto/src/mic.rs`). Host menyatakan dukungannya di DESCRIBE (`a=x-cloudpc-mic:1`),
+dalam pesan kontrol terenkripsi (`proto/src/mic.rs`). Host menyatakan dukungannya di DESCRIBE (`a=x-cgi-mic:1`),
 jadi Sunshine dan Moonlight asli tidak terpengaruh. Keluaran host: perangkat mikrofon USB lewat port serial
 (`--mic pico`) atau berkas WAV (`--mic wav:<berkas>`).
 

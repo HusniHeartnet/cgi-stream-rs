@@ -1,4 +1,4 @@
-//! Fungsi yang dipanggil kelas Kotlin `id.cloudpc.stream.Native` (lihat `android/kotlin/id/cloudpc/stream/Native.kt`).
+//! Fungsi yang dipanggil kelas Kotlin `id.cloudgamingindonesia.stream.Native` (lihat `android/kotlin/id/cloudgamingindonesia/stream/Native.kt`).
 //!
 //! Satu stream = satu `Session`: thread sesi (jaringan, decode, suara) + keadaan bersama. `start` mengembalikan pegangan
 //! (pointer sebagai `long`); semua fungsi lain menerimanya; `stop` mengakhiri dan membebaskannya. Sisi Kotlin menjamin
@@ -12,12 +12,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use cloudpc_stream_client::input::{channel, relative_packets, text_packets, InputPacket};
-use cloudpc_stream_client::nvhttp::{self, HostAddr};
-use cloudpc_stream_client::rtsp::Codec;
-use cloudpc_stream_client::session::{self, AudioSink, CodecChoice, Event, Outputs, StreamOptions};
-use cloudpc_stream_client::store::Store;
-use cloudpc_stream_proto::input as wire;
+use cgi_stream_client::input::{channel, relative_packets, text_packets, InputPacket};
+use cgi_stream_client::nvhttp::{self, HostAddr};
+use cgi_stream_client::rtsp::Codec;
+use cgi_stream_client::session::{self, AudioSink, CodecChoice, Event, Outputs, StreamOptions};
+use cgi_stream_client::store::Store;
+use cgi_stream_proto::input as wire;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -101,7 +101,7 @@ fn pair(dir: &str, host: &str, pin: &str) -> Result<(), String> {
 
 /// Pairing dengan PIN (memblokir sampai selesai; panggil dari thread latar). Teks kosong = berhasil, selain itu pesan galat.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_pair<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, dir: JString<'l>, host: JString<'l>, pin: JString<'l>) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_pair<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, dir: JString<'l>, host: JString<'l>, pin: JString<'l>) -> jstring {
     let (dir, host, pin) = (string(&mut env, &dir), string(&mut env, &host), string(&mut env, &pin));
     let message = match catch_unwind(|| pair(&dir, &host, &pin)) {
         Ok(Ok(())) => String::new(),
@@ -178,7 +178,7 @@ fn stream(shared: &Arc<Shared>, window: NativeWindow, p: &Params, log: &mut Log)
 /// Mulai stream ke `surface`. Mengembalikan pegangan (0 = gagal sebelum mulai; pesannya tidak ada, cek log).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_id_cloudpc_stream_Native_start<'l>(
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_start<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
     dir: JString<'l>,
@@ -214,7 +214,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_start<'l>(
         overlay.set_look_speed(pointer_speed);
     }
     let for_thread = Arc::clone(&shared);
-    let thread = std::thread::Builder::new().name("cloudpc-stream".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("cgi-stream".into()).spawn(move || {
         let mut log = Log::create(Path::new(&params.log_path));
         let outcome = catch_unwind(AssertUnwindSafe(|| stream(&for_thread, window, &params, &mut log)));
         let error = match outcome {
@@ -236,7 +236,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_start<'l>(
 
 /// Akhiri stream dan bebaskan pegangan (memblokir sampai thread sesi selesai; panggil dari thread latar).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_stop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_stop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) {
     if handle == 0 {
         return;
     }
@@ -261,20 +261,20 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_stop<'l>(_env: JNIEnv<'l>, 
 }
 
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_ended<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_ended<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
     flag(session(handle).is_none_or(|s| s.shared.ended.load(Ordering::Relaxed)))
 }
 
 /// Pesan galat stream yang sudah berakhir (kosong = berakhir normal).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_error<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_error<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
     let text = session(handle).map(|s| Shared::get(&s.shared.error)).unwrap_or_default();
     to_java(&mut env, &text)
 }
 
 /// Teks lapisan statistik (jaringan + decode); sebelum gambar pertama berisi kalimat kemajuan.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_status<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_status<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
     let text = session(handle)
         .map(|s| {
             let status = Shared::get(&s.shared.status);
@@ -323,7 +323,7 @@ fn unplug_overlay_pad(shared: &Shared) {
 
 /// Baris ringkas untuk pil statistik: "60 FPS · 24 ms · 6 Mbps". Kosong sebelum gambar mengalir.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_brief<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_brief<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
     let text = session(handle).map(|s| Shared::get(&s.shared.brief)).unwrap_or_default();
     to_java(&mut env, &text)
 }
@@ -331,7 +331,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_brief<'l>(mut env: JNIEnv<'
 /// Sentuhan layar. Yang mengenai stik layar menjadi input gamepad; sisanya trackpad. `action`: 0 turun, 1 gerak, 2 naik,
 /// 3 batal. Hasil: 0 = tidak ada, 1 = buka/tutup keyboard, 2 = stik layar berubah (gambar ulang).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_touch<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, action: jint, id: jint, x: jfloat, y: jfloat, time_ms: jlong) -> jint {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_touch<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, action: jint, id: jint, x: jfloat, y: jfloat, time_ms: jlong) -> jint {
     let Some(session) = session(handle) else { return 0 };
     guarded(0, || {
         let kind = match action {
@@ -362,7 +362,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_touch<'l>(_env: JNIEnv<'l>,
 
 /// Tombol keyboard (fisik atau tombol khusus keyboard layar). False = tidak dikenal, biarkan Android menanganinya.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_key<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, key_code: jint, down: jboolean) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_key<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, key_code: jint, down: jboolean) -> jboolean {
     let Some(session) = session(handle) else { return JNI_FALSE };
     guarded(JNI_FALSE, || {
         let packets = session.shared.keyboard.lock().ok().and_then(|mut k| k.key(key_code, down != JNI_FALSE));
@@ -378,7 +378,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_key<'l>(_env: JNIEnv<'l>, _
 
 /// Teks dari keyboard layar (huruf, emoji, hasil prediksi).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_text<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, text: JString<'l>) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_text<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, text: JString<'l>) {
     let text = string(&mut env, &text);
     if let Some(session) = session(handle) {
         session.shared.push(text_packets(&text));
@@ -387,7 +387,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_text<'l>(mut env: JNIEnv<'l
 
 /// Tombol gamepad. False = bukan tombol gamepad.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padButton<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, device: jint, key_code: jint, down: jboolean) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padButton<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, device: jint, key_code: jint, down: jboolean) -> jboolean {
     let Some(session) = session(handle) else { return JNI_FALSE };
     guarded(JNI_FALSE, || {
         let packet = session.shared.pads.lock().ok().and_then(|mut p| p.button(device, key_code, down != JNI_FALSE));
@@ -400,7 +400,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padButton<'l>(_env: JNIEnv<
 /// Sumbu gamepad dari satu `MotionEvent` (semua -1..1, pemicu 0..1).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padAxes<'l>(
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padAxes<'l>(
     _env: JNIEnv<'l>,
     _class: JClass<'l>,
     handle: jlong,
@@ -422,7 +422,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padAxes<'l>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padGone<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, device: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padGone<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, device: jint) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         let packet = session.shared.pads.lock().ok().and_then(|mut p| p.disconnect(device));
@@ -432,7 +432,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padGone<'l>(_env: JNIEnv<'l
 
 /// Mouse fisik (USB/Bluetooth) yang ditangkap: gerak relatif.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_mouseMove<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, dx: jint, dy: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_mouseMove<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, dx: jint, dy: jint) {
     if let Some(session) = session(handle) {
         session.shared.push(relative_packets(dx, dy));
     }
@@ -440,7 +440,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_mouseMove<'l>(_env: JNIEnv<
 
 /// Tombol mouse fisik: 1 kiri, 2 tengah, 3 kanan, 4 X1, 5 X2.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_mouseButton<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, button: jint, down: jboolean) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_mouseButton<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, button: jint, down: jboolean) {
     if let Some(session) = session(handle) {
         if (1..=5).contains(&button) {
             session.shared.push([InputPacket { channel: channel::MOUSE, data: wire::mouse_button(down != JNI_FALSE, button as u8) }]);
@@ -450,7 +450,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_mouseButton<'l>(_env: JNIEn
 
 /// Roda mouse fisik (120 = satu takik).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_scroll<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, amount: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_scroll<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, amount: jint) {
     if let Some(session) = session(handle) {
         let amount = amount.clamp(-32767, 32767) as i16;
         if amount != 0 {
@@ -481,13 +481,13 @@ fn release_overlay(shared: &Shared) {
 
 /// Profil stik layar: 0 = Gamepad (stik Xbox), 1 = Minecraft (keyboard + mouse).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padProfile<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jint {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padProfile<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jint {
     session(handle).and_then(|s| s.shared.overlay.lock().ok().map(|o| o.profile().index() as jint)).unwrap_or(0)
 }
 
 /// Ganti profil stik layar (ikut tersimpan). Profil keyboard tidak memakai stik Xbox, jadi stik virtualnya dicabut dari PC.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padSetProfile<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, profile: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padSetProfile<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, profile: jint) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         let uses_gamepad = match session.shared.overlay.lock() {
@@ -507,7 +507,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padSetProfile<'l>(_env: JNI
 
 /// Ukuran area gambar stik layar (piksel); dipanggil saat stream mulai dan tiap ukuran tampilan berubah.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padView<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, width: jint, height: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padView<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, width: jint, height: jint) {
     if let Some(session) = session(handle) {
         if let Ok(mut overlay) = session.shared.overlay.lock() {
             overlay.set_view(width as f32, height as f32);
@@ -516,13 +516,13 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padView<'l>(_env: JNIEnv<'l
 }
 
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padShown<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padShown<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
     flag(session(handle).is_some_and(|s| s.shared.overlay.lock().is_ok_and(|o| o.shown())))
 }
 
 /// Tampilkan/sembunyikan stik layar (pilihan ini ikut tersimpan). Saat disembunyikan, stik virtualnya dicabut dari PC.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padShow<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, shown: jboolean) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padShow<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, shown: jboolean) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         let shown = shown != JNI_FALSE;
@@ -542,7 +542,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padShow<'l>(_env: JNIEnv<'l
 
 /// Masuk/keluar mode atur. Keluar = tata letak disimpan di HP pemain.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padEdit<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, editing: jboolean) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padEdit<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, editing: jboolean) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         let editing = editing != JNI_FALSE;
@@ -560,7 +560,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padEdit<'l>(_env: JNIEnv<'l
 /// Tombol mode atur: 1 perbesar, 2 perkecil, 3 sembunyikan/tampilkan kontrol terpilih, 4 kembali ke tata letak bawaan,
 /// 5 hapus tombol buatan pemain yang terpilih. Langsung disimpan (pemain bisa meninggalkan layar tanpa menekan Selesai).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padEditAction<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, action: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padEditAction<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, action: jint) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         if let (Some(action), Ok(mut overlay)) = (EditAction::from_code(action), session.shared.overlay.lock()) {
@@ -573,21 +573,21 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padEditAction<'l>(_env: JNI
 
 /// Pilihan aksi untuk tombol buatan pemain, satu per baris: `kode|nama di daftar|tulisan bawaan` (`overlay::action_choices`).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padChoices<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padChoices<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
     let text: String = crate::overlay::action_choices().iter().map(|(code, name, label)| format!("{code}|{name}|{label}\n")).collect();
     to_java(&mut env, &text)
 }
 
 /// Kontrol terpilih di mode atur (`Overlay::selected_info`); kosong = belum ada yang terpilih.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padSelected<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padSelected<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
     let text = session(handle).and_then(|s| s.shared.overlay.lock().ok().map(|o| o.selected_info())).unwrap_or_default();
     to_java(&mut env, &text)
 }
 
 /// Tambah tombol buatan pemain (`mode`: 0 tahan, 1 hidup/mati, 2 tahan sambil mengarahkan). Langsung disimpan di HP.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padAdd<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, label: JString<'l>, action: JString<'l>, mode: jint) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padAdd<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, label: JString<'l>, action: JString<'l>, mode: jint) -> jboolean {
     let (label, action) = (string(&mut env, &label), string(&mut env, &action));
     let Some(session) = session(handle) else { return JNI_FALSE };
     guarded(JNI_FALSE, || {
@@ -601,7 +601,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padAdd<'l>(mut env: JNIEnv<
 
 /// Ganti aksi, cara kerja, dan tulisan kontrol terpilih. Langsung disimpan di HP.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padChange<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, label: JString<'l>, action: JString<'l>, mode: jint) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padChange<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, label: JString<'l>, action: JString<'l>, mode: jint) -> jboolean {
     let (label, action) = (string(&mut env, &label), string(&mut env, &action));
     let Some(session) = session(handle) else { return JNI_FALSE };
     guarded(JNI_FALSE, || {
@@ -616,14 +616,14 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padChange<'l>(mut env: JNIE
 
 /// Daftar kontrol untuk digambar (format di `Overlay::describe`). Kosong = tidak ada yang digambar.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padDraw<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padDraw<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {
     let text = session(handle).and_then(|s| s.shared.overlay.lock().ok().map(|o| o.describe())).unwrap_or_default();
     to_java(&mut env, &text)
 }
 
 /// Area gambar PC di dalam tampilan (piksel), untuk mode sentuh langsung (toko): ketukan dipetakan ke posisi di gambar.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_padPicture<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, left: jint, top: jint, width: jint, height: jint) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_padPicture<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, left: jint, top: jint, width: jint, height: jint) {
     if let Some(session) = session(handle) {
         if let Ok(mut overlay) = session.shared.overlay.lock() {
             overlay.set_picture(left as f32, top as f32, width as f32, height as f32);
@@ -634,18 +634,18 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_padPicture<'l>(_env: JNIEnv
 // ---- gyro (bidik dengan memiringkan HP) --------------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_gyroEnabled<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_gyroEnabled<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
     flag(session(handle).is_some_and(|s| s.shared.overlay.lock().is_ok_and(|o| o.gyro())))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_gyroInverted<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_gyroInverted<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jboolean {
     flag(session(handle).is_some_and(|s| s.shared.overlay.lock().is_ok_and(|o| o.gyro_inverted())))
 }
 
 /// Nyalakan/matikan gyro dan arah terbaliknya (ikut tersimpan bersama tata letak stik layar).
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_gyroSet<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, enabled: jboolean, inverted: jboolean) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_gyroSet<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, enabled: jboolean, inverted: jboolean) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         if let Ok(mut overlay) = session.shared.overlay.lock() {
@@ -662,7 +662,7 @@ pub extern "system" fn Java_id_cloudpc_stream_Native_gyroSet<'l>(_env: JNIEnv<'l
 /// Satu sampel giroskop dalam sumbu layar (lihat `gyro.rs`): `yaw`/`pitch` rad/dtk, `seconds` jeda sejak sampel
 /// sebelumnya. Diabaikan saat gyro mati, saat mengatur tombol, dan saat toko terbuka.
 #[no_mangle]
-pub extern "system" fn Java_id_cloudpc_stream_Native_gyro<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, yaw: jfloat, pitch: jfloat, seconds: jfloat) {
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_gyro<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong, yaw: jfloat, pitch: jfloat, seconds: jfloat) {
     let Some(session) = session(handle) else { return };
     guarded((), || {
         let (active, invert) = match session.shared.overlay.lock() {

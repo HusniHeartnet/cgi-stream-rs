@@ -1,4 +1,4 @@
-//! Stik di layar: tata letak bawaan CloudPC yang bisa diatur ulang tiap pemain.
+//! Stik di layar: tata letak bawaan CGI yang bisa diatur ulang tiap pemain.
 //!
 //! Dua tata letak ("profil"), masing-masing punya bawaan dan disimpan terpisah:
 //! - `Gamepad`  : stik Xbox (dua stik analog, d-pad, A/B/X/Y, LB/RB/LT/RT, Start/Back, L3/R3) untuk game yang membaca gamepad.
@@ -357,7 +357,7 @@ struct Saved {
     gyro_invert: bool,
 }
 
-/// Tata letak bawaan CloudPC untuk satu profil (posisi mendatar; lihat catatan modul untuk satuannya).
+/// Tata letak bawaan CGI untuk satu profil (posisi mendatar; lihat catatan modul untuk satuannya).
 pub fn default_controls(profile: Profile) -> Vec<Control> {
     let c = |id: &str, label: &str, kind, side, x, y, size| Control { id: id.to_string(), label: label.to_string(), kind, side, x, y, size, visible: true };
     match profile {

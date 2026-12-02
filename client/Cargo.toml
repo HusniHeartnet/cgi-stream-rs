@@ -1,13 +1,18 @@
 [package]
-name = "cloudpc-stream-client"
+name = "cgi-stream-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Client streaming CloudPC (pengganti Moonlight): terima, decode, tampilkan, kirim input"
+description = "Penampil layar PC Cloud Gaming Indonesia (pengganti Moonlight): terima, decode, tampilkan, kirim input"
+
+# Nama program yang dilihat pemain (Task Manager, folder aplikasi). Nama crate menyusul di tahap ganti nama kode.
+[[bin]]
+name = "cgi-stream-client"
+path = "src/main.rs"
 
 [dependencies]
-cloudpc-stream-proto = { path = "../proto" }
-cloudpc-stream-common = { path = "../common" }
+cgi-stream-proto = { path = "../proto" }
+cgi-stream-common = { path = "../common" }
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rusty_enet = "0.4"
@@ -28,5 +33,5 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Foundation_Numeri
 embed-resource = "3"
 
 [dev-dependencies]
-cloudpc-stream-host = { path = "../host" }
+cgi-stream-host = { path = "../host" }
 tempfile = "3"

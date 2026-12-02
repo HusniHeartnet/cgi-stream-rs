@@ -16,8 +16,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::rtp::read_ping;
-use cloudpc_stream_proto::video::server_codec_mode;
+use cgi_stream_proto::rtp::read_ping;
+use cgi_stream_proto::video::server_codec_mode;
 
 use crate::control::Command;
 use crate::nvhttp::Host;
@@ -195,7 +195,7 @@ fn stream(_host: &Host, _socket: &UdpSocket, _target: &Target) -> Result<(), Str
 
 #[cfg(windows)]
 fn stream(host: &Host, socket: &UdpSocket, target: &Target) -> Result<(), String> {
-    use cloudpc_stream_proto::video::FrameType;
+    use cgi_stream_proto::video::FrameType;
 
     use capture::{Capture, CaptureError};
     use encode::Encoder;
@@ -214,7 +214,7 @@ fn stream(host: &Host, socket: &UdpSocket, target: &Target) -> Result<(), String
     host.log(|| format!("video: ping diterima dari {client}"));
     // Selama stream: timer 0,5 ms, prioritas tinggi, MMCSS DWM, Wi-Fi mode streaming, Mouse Keys bila tanpa mouse
     // (seperti Sunshine). Dikembalikan saat fungsi ini selesai.
-    let mode = cloudpc_stream_common::streaming_mode::StreamingMode::enter(cloudpc_stream_common::streaming_mode::Options { host: true });
+    let mode = cgi_stream_common::streaming_mode::StreamingMode::enter(cgi_stream_common::streaming_mode::Options { host: true });
     host.log(|| format!("video: mode streaming {:?}", mode.applied));
 
     let config = &target.config;
@@ -375,7 +375,7 @@ const REOPEN_BACKOFF_MS: [u64; 9] = [0, 20, 50, 100, 150, 250, 350, 450, 600];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_proto::rtp::write_ping;
+    use cgi_stream_proto::rtp::write_ping;
 
     #[cfg(windows)]
     #[test]

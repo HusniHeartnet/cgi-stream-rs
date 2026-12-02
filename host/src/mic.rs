@@ -1,7 +1,7 @@
-//! Mikrofon pemain di host (ekstensi CloudPC, lihat `proto::mic`): paket Opus dari kanal kontrol -> PCM -> keluaran.
+//! Mikrofon pemain di host (ekstensi CGI, lihat `proto::mic`): paket Opus dari kanal kontrol -> PCM -> keluaran.
 //!
 //! Windows tidak punya cara membuat mikrofon virtual tanpa driver kernel bertanda tangan, jadi keluarannya PERANGKAT
-//! USB kecil ("CloudPC Mic", Raspberry Pi Pico dengan firmware `mic-pico`) yang oleh Windows dan game terlihat sebagai
+//! USB kecil ("CGI Mic", Raspberry Pi Pico dengan firmware `mic-pico`) yang oleh Windows dan game terlihat sebagai
 //! mikrofon USB biasa. Host mengirim PCM ke perangkat itu lewat port serial USB-nya; perangkat itulah yang memegang
 //! jam (ia menyajikan sampel ke Windows 1 ms sekali) dan menyangga jitter jaringan.
 //!
@@ -14,15 +14,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_common::voice::VoiceDecoder;
-use cloudpc_stream_proto::mic::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
+use cgi_stream_common::voice::VoiceDecoder;
+use cgi_stream_proto::mic::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
 
 use crate::nvhttp::Host;
 
 /// Ke mana suara mikrofon pemain dikeluarkan (`--mic`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicTarget {
-    /// Perangkat CloudPC Mic. `None` = cari sendiri dari VID/PID USB; `Some("COM7")` = port ini.
+    /// Perangkat CGI Mic. `None` = cari sendiri dari VID/PID USB; `Some("COM7")` = port ini.
     Pico(Option<String>),
     /// Berkas WAV (uji).
     Wav(PathBuf),
@@ -115,7 +115,7 @@ impl MicReceiver {
     }
 }
 
-/// Format kawat serial host -> CloudPC Mic. HARUS sama dengan `mic-pico/src/link.rs` (firmware ada di repo lain,
+/// Format kawat serial host -> CGI Mic. HARUS sama dengan `mic-pico/src/link.rs` (firmware ada di repo lain,
 /// jadi konstanta ini disalin; tes `serial_frame_layout` di kedua sisi memakai vektor yang sama).
 pub mod link {
     /// VID pid.codes dengan PID uji: cukup untuk perangkat yang hanya dipakai di PC host sendiri.
@@ -251,7 +251,7 @@ impl MicOutput for WavOutput {
     }
 }
 
-/// Perangkat CloudPC Mic lewat port serial USB-nya.
+/// Perangkat CGI Mic lewat port serial USB-nya.
 pub struct PicoOutput {
     port: Box<dyn serialport::SerialPort>,
     name: String,
@@ -260,7 +260,7 @@ pub struct PicoOutput {
     last_report: Instant,
 }
 
-/// Port serial perangkat CloudPC Mic yang tercolok (dari VID/PID USB), bila ada.
+/// Port serial perangkat CGI Mic yang tercolok (dari VID/PID USB), bila ada.
 pub fn find_pico() -> Option<String> {
     let ports = serialport::available_ports().ok()?;
     ports.into_iter().find_map(|port| match port.port_type {
@@ -273,7 +273,7 @@ impl PicoOutput {
     pub fn open(port: Option<&str>) -> Result<PicoOutput, String> {
         let name = match port {
             Some(name) => name.to_string(),
-            None => find_pico().ok_or("perangkat CloudPC Mic tidak tercolok (tidak ada port serial USB 1209:0001)")?,
+            None => find_pico().ok_or("perangkat CGI Mic tidak tercolok (tidak ada port serial USB 1209:0001)")?,
         };
         // Kecepatan baud tidak berarti untuk serial USB; batas waktu tulis pendek supaya perangkat yang macet tidak
         // menahan thread mikrofon.
@@ -342,7 +342,7 @@ impl MicOutput for PicoOutput {
         self.last_report = Instant::now();
         let status = self.last_status.take()?;
         Some(format!(
-            "CloudPC Mic {} (firmware v{}): disangga {} ms, suara habis {} kali, dibuang {} ms",
+            "CGI Mic {} (firmware v{}): disangga {} ms, suara habis {} kali, dibuang {} ms",
             self.name,
             status.version,
             u32::from(status.buffered) * 1000 / SAMPLE_RATE,
@@ -352,11 +352,11 @@ impl MicOutput for PicoOutput {
     }
 }
 
-/// Uji perangkat tanpa sesi stream: kirim nada 440 Hz selama `seconds` dengan tempo waktu nyata (rekam "CloudPC Mic"
+/// Uji perangkat tanpa sesi stream: kirim nada 440 Hz selama `seconds` dengan tempo waktu nyata (rekam "CGI Mic"
 /// di Windows untuk mendengarnya) dan kembalikan laporan perangkat tiap detik. `seconds` 0 = hanya baca laporan.
 pub fn check_pico(port: Option<&str>, seconds: u64, mut progress: impl FnMut(String)) -> Result<(), String> {
     let mut pico = PicoOutput::open(port)?;
-    progress(format!("CloudPC Mic ditemukan di {}", pico.name()));
+    progress(format!("CGI Mic ditemukan di {}", pico.name()));
     let frames = seconds.max(2) * 1000 / u64::from(FRAME_MS);
     let start = Instant::now();
     let mut reported = 0u64;
@@ -365,7 +365,7 @@ pub fn check_pico(port: Option<&str>, seconds: u64, mut progress: impl FnMut(Str
             std::thread::sleep(wait);
         }
         if seconds > 0 {
-            let tone: Vec<i16> = cloudpc_stream_common::voice::test_tone(440.0, frame).iter().map(|s| (s * 32767.0) as i16).collect();
+            let tone: Vec<i16> = cgi_stream_common::voice::test_tone(440.0, frame).iter().map(|s| (s * 32767.0) as i16).collect();
             pico.write(&tone)?;
         }
         let second = start.elapsed().as_secs();
@@ -380,7 +380,7 @@ pub fn check_pico(port: Option<&str>, seconds: u64, mut progress: impl FnMut(Str
     pico.flush()?;
     match pico.status() {
         Some(_) => Ok(()),
-        None => Err("port terbuka tetapi perangkat tidak mengirim laporan: bukan CloudPC Mic, atau firmware macet".into()),
+        None => Err("port terbuka tetapi perangkat tidak mengirim laporan: bukan CGI Mic, atau firmware macet".into()),
     }
 }
 
@@ -389,7 +389,7 @@ fn open_output(target: &MicTarget) -> Result<(Box<dyn MicOutput>, String), Strin
         MicTarget::Wav(path) => Ok((Box::new(WavOutput::create(path)?), format!("berkas {}", path.display()))),
         MicTarget::Pico(port) => {
             let output = PicoOutput::open(port.as_deref())?;
-            let name = format!("CloudPC Mic di {}", output.name());
+            let name = format!("CGI Mic di {}", output.name());
             Ok((Box::new(output), name))
         }
     }
@@ -476,7 +476,7 @@ pub(crate) fn serve(host: Arc<Host>, target: MicTarget, packets: Receiver<MicMes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_common::voice::{test_tone, tone_purity, VoiceEncoder};
+    use cgi_stream_common::voice::{test_tone, tone_purity, VoiceEncoder};
 
     fn tone_packets(count: u64) -> Vec<Vec<u8>> {
         let mut encoder = VoiceEncoder::new().unwrap();

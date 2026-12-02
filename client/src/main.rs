@@ -1,4 +1,4 @@
-//! Baris perintah client stream CloudPC. Bentuk perintahnya sama dengan yang dipakai aplikasi CloudPC untuk Moonlight
+//! Baris perintah client stream CGI. Bentuk perintahnya sama dengan yang dipakai aplikasi CGI untuk Moonlight
 //! (`pair <host> --pin <pin>`, `stream <host> <app> ...`), supaya bisa menggantikannya tanpa mengubah aplikasi.
 //!
 //! Beda penting: host dihubungi HANYA di alamat yang diberikan (Moonlight bisa memakai alamat LAN yang diingatnya).
@@ -6,30 +6,30 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_client::nvhttp::{self, HostAddr};
-use cloudpc_stream_client::rtsp::Codec;
-use cloudpc_stream_client::session::{self, CodecChoice, StreamOptions};
-use cloudpc_stream_client::store::{self, Store};
+use cgi_stream_client::nvhttp::{self, HostAddr};
+use cgi_stream_client::rtsp::Codec;
+use cgi_stream_client::session::{self, CodecChoice, StreamOptions};
+use cgi_stream_client::store::{self, Store};
 
 const USAGE: &str = "Perintah:
-  cloudpc-stream-client pair <host[:port]> --pin <4 angka>
-  cloudpc-stream-client list <host[:port]>
-  cloudpc-stream-client stream <host[:port]> <aplikasi> [--resolution 1920x1080] [--fps 60] [--bitrate 20000]
+  cgi-stream-client pair <host[:port]> --pin <4 angka>
+  cgi-stream-client list <host[:port]>
+  cgi-stream-client stream <host[:port]> <aplikasi> [--resolution 1920x1080] [--fps 60] [--bitrate 20000]
                         [--video-codec auto|H.264|HEVC|AV1] [--video-decoder auto|hardware|software]
                         [--display-mode windowed|borderless|fullscreen] [--frontend sdl]
                         [--seconds N] [--dump-video <file>] [--headless] [--persist]
-  cloudpc-stream-client quit <host[:port]>
-  cloudpc-stream-client decode-test <berkas .h264|.hevc|.obu> <H.264|HEVC|AV1> [--video-decoder software]
-  cloudpc-stream-client self-test [--seconds 5]      (jendela + suara tanpa host)
-  cloudpc-stream-client check-mic [--seconds 2]      (buka mikrofon bawaan, laporkan angka saja)
-  cloudpc-stream-client --version
-Opsi umum: --data <folder> (bawaan %APPDATA%\\CloudPC\\stream-client).
+  cgi-stream-client quit <host[:port]>
+  cgi-stream-client decode-test <berkas .h264|.hevc|.obu> <H.264|HEVC|AV1> [--video-decoder software]
+  cgi-stream-client self-test [--seconds 5]      (jendela + suara tanpa host)
+  cgi-stream-client check-mic [--seconds 2]      (buka mikrofon bawaan, laporkan angka saja)
+  cgi-stream-client --version
+Opsi umum: --data <folder> (bawaan %APPDATA%\\CloudGamingIndonesia\\stream-client).
 Opsi Moonlight lain yang tidak dikenal diterima dan diabaikan.
 `stream` menampilkan gambar di jendela (decode hardware D3D11VA lewat FFmpeg); --headless = tanpa jendela.
 Suara diputar di perangkat bawaan (--no-audio = tanpa suara). Input: keyboard, mouse (--absolute-mouse | bawaan relatif),
 gamepad XInput (--no-input = hanya menonton); --vsync, --quit-after, --audio-on-host, --game-optimization seperti Moonlight; --capture-system-keys never|fullscreen|always. Ctrl+Alt+Shift + Q keluar, X layar penuh, Z lepas input,
 M mode mouse, D kecilkan, V tempel teks, K tangkap tombol sistem, S statistik (--performance-overlay = tampil sejak awal). Log bergaya Moonlight (blok Global video stats).
---microphone: kirim suara mikrofon ke host CloudPC yang punya keluaran mikrofon (--microphone-muted = mulai bisu); Ctrl+Alt+Shift+B bisu/nyala.
+--microphone: kirim suara mikrofon ke PC cloud yang punya keluaran mikrofon (--microphone-muted = mulai bisu); Ctrl+Alt+Shift+B bisu/nyala.
 --persist: jendela tetap sama saat koneksi putus (sambung ulang otomatis) dan saat ganti kualitas (baris stdin
 `quality --bitrate N --fps N --resolution WxH --video-codec C`), supaya Window Capture (TikTok LIVE, OBS) tidak hilang.";
 
@@ -128,7 +128,7 @@ fn main() {
     let args = Args::parse(std::env::args().skip(1).collect());
     let command = args.positional.first().map(String::as_str);
     if args.get("--version").is_some() || command == Some("--version") {
-        println!("cloudpc-stream-client {}", env!("CARGO_PKG_VERSION"));
+        println!("cgi-stream-client {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let data = args.get("--data").map(PathBuf::from).unwrap_or_else(store::default_dir);
@@ -163,7 +163,7 @@ fn main() {
                 CodecChoice::Auto => fail("decode-test butuh codec: H.264, HEVC, atau AV1"),
             };
             let hardware = args.get("--video-decoder") != Some("software");
-            match cloudpc_stream_client::video::ff::decode_file(std::path::Path::new(path), codec, hardware) {
+            match cgi_stream_client::video::ff::decode_file(std::path::Path::new(path), codec, hardware) {
                 Ok(r) if r.frames > 0 && r.errors == 0 => println!("Decode OK: {} ({}), {} frame {}x{}", r.decoder, if r.hardware { "hardware" } else { "perangkat lunak" }, r.frames, r.size.0, r.size.1),
                 Ok(r) => fail(&format!("Decode gagal: {r:?}")),
                 Err(e) => fail(&format!("Decode gagal: {e}")),
@@ -172,7 +172,7 @@ fn main() {
         Some("check-mic") => {
             // Buka mikrofon bawaan sebentar dan laporkan angka saja; suaranya tidak disimpan dan tidak dikirim.
             let seconds = u64::from(args.number("--seconds", 2));
-            let microphone = cloudpc_stream_client::mic::Microphone::open(false).unwrap_or_else(|e| fail(&format!("Mikrofon tidak bisa dipakai: {e}")));
+            let microphone = cgi_stream_client::mic::Microphone::open(false).unwrap_or_else(|e| fail(&format!("Mikrofon tidak bisa dipakai: {e}")));
             std::thread::sleep(Duration::from_secs(seconds));
             let stats = microphone.stats();
             let trouble = microphone.take_trouble();
@@ -185,7 +185,7 @@ fn main() {
         Some("self-test") => {
             // Uji jendela + suara tanpa host (mis. di Mac baru): pola uji bergerak dan nada 440 Hz.
             let seconds = u64::from(args.number("--seconds", 5));
-            match cloudpc_stream_client::frontend_sdl::self_test(seconds) {
+            match cgi_stream_client::frontend_sdl::self_test(seconds) {
                 Ok((renderer, frames)) => println!("Uji mandiri OK: renderer {renderer}, {frames} frame tampil, nada 440 Hz diputar"),
                 Err(e) => fail(&format!("Uji mandiri gagal: {e}")),
             }
@@ -195,27 +195,27 @@ fn main() {
             let options = stream_options(&args).unwrap_or_else(|e| fail(&e));
             let (width, height) = (options.width, options.height);
             // `--persist`: perintah dari aplikasi lewat stdin, sambung ulang otomatis di jendela yang sama.
-            let control = args.has("--persist").then(cloudpc_stream_client::persist::Control::from_stdin);
+            let control = args.has("--persist").then(cgi_stream_client::persist::Control::from_stdin);
             let limit = args.get("--seconds").map(|_| Duration::from_secs(u64::from(args.number("--seconds", 0))));
             let started = Instant::now();
             run_log::start(&data);
             let log = |text: &str| log_line(started, text);
             let quit_after = args.has("--quit-after");
-            // macOS: aplikasi CloudPC menghentikan stream dengan SIGTERM; akhiri sesi dengan rapi (statistik tetap ditulis).
+            // macOS: aplikasi CGI menghentikan stream dengan SIGTERM; akhiri sesi dengan rapi (statistik tetap ditulis).
             terminate::install();
             let (result, shown, audio_out) = if use_sdl(&args) {
                 // Tampilan SDL memegang thread ini (aturan macOS); sesi jalan di thread lain.
                 let sdl_options = sdl_options(&args, width, height);
                 let (addr, data, options) = (addr.clone(), data.clone(), options.clone());
                 let base = Args { positional: args.positional.clone(), options: args.options.clone() };
-                let run = cloudpc_stream_client::frontend_sdl::run(sdl_options, move |mut sink, mut audio| {
+                let run = cgi_stream_client::frontend_sdl::run(sdl_options, move |mut sink, mut audio| {
                     let store = Store::open(&data)?;
                     let mut events = event_logger(started, "SDL");
                     let stopped = || terminate::requested() || limit.is_some_and(|l| started.elapsed() >= l);
                     let log = |line: &str| log_line(started, line);
                     let mut microphone = open_microphone(&base, &log);
                     let mut env = StreamEnv { addr: &addr, store: &store, video: Some(&mut sink), audio: audio.as_mut(), mic: microphone.as_mut(), events: &mut events, stopped: &stopped, log: &log, base: &base };
-                    let result = cloudpc_stream_client::persist::run_series(&mut env, options, control.as_ref());
+                    let result = cgi_stream_client::persist::run_series(&mut env, options, control.as_ref());
                     if quit_after {
                         quit_host(&addr, &store, started);
                     }
@@ -233,7 +233,7 @@ fn main() {
                 let mut events = event_logger(started, if display.is_some() { "D3D11VA" } else { "" });
                 let mut microphone = open_microphone(&args, &log);
                 let mut env = StreamEnv { addr: &addr, store: &store, video: display.as_mut(), audio: player.as_mut(), mic: microphone.as_mut(), events: &mut events, stopped: &stop, log: &log, base: &args };
-                let result = cloudpc_stream_client::persist::run_series(&mut env, options, control.as_ref());
+                let result = cgi_stream_client::persist::run_series(&mut env, options, control.as_ref());
                 if let Some(stats) = microphone.as_ref().map(|m| m.stats()) {
                     log(&format!("Ringkasan: mikrofon {} paket direkam, {} dibuang (antrean penuh), perangkat dibuka {} kali", stats.packets, stats.dropped, stats.opens));
                 }
@@ -292,10 +292,10 @@ fn main() {
 }
 
 #[cfg(windows)]
-type DisplayHandle = cloudpc_stream_client::video::display::Display;
+type DisplayHandle = cgi_stream_client::video::display::Display;
 #[cfg(not(windows))]
 type DisplayHandle = NoDisplay;
-type DisplaySummary = cloudpc_stream_client::video::DisplayReport;
+type DisplaySummary = cgi_stream_client::video::DisplayReport;
 
 /// Jendela video belum ada di luar Windows (macOS menyusul): `stream` berjalan tanpa jendela.
 #[cfg(not(windows))]
@@ -303,7 +303,7 @@ struct NoDisplay;
 #[cfg(not(windows))]
 impl session::VideoSink for NoDisplay {
     fn start(&mut self, _: Codec) {}
-    fn frame(&mut self, _: cloudpc_stream_client::video::depacketize::VideoFrame) {}
+    fn frame(&mut self, _: cgi_stream_client::video::depacketize::VideoFrame) {}
     fn take_idr_request(&mut self) -> bool {
         false
     }
@@ -314,28 +314,28 @@ impl session::VideoSink for NoDisplay {
 
 #[cfg(windows)]
 fn open_display(args: &Args, width: u32, height: u32) -> Option<DisplayHandle> {
-    use cloudpc_stream_client::video::display::{Display, DisplayOptions};
+    use cgi_stream_client::video::display::{Display, DisplayOptions};
     if args.has("--headless") {
         return None;
     }
     let fullscreen = matches!(args.get("--display-mode"), Some("fullscreen" | "borderless"));
     // Mode jendela: ukuran stream, paling besar 1280x720 (bisa diubah dengan menarik tepi jendela).
     let scale = (1280.0 / width as f64).min(720.0 / height as f64).min(1.0);
-    use cloudpc_stream_client::input::win::{InputOptions, SystemKeys};
+    use cgi_stream_client::input::win::{InputOptions, SystemKeys};
     let system_keys = match args.get("--capture-system-keys") {
         Some("never") => SystemKeys::Never,
         Some("always") => SystemKeys::Always,
         _ => SystemKeys::Fullscreen,
     };
-    // Bawaan relatif (mode game), sama dengan Moonlight dan argumen aplikasi CloudPC (`--no-absolute-mouse`).
+    // Bawaan relatif (mode game), sama dengan Moonlight dan argumen aplikasi CGI (`--no-absolute-mouse`).
     let input = InputOptions { enabled: !args.has("--no-input"), absolute_mouse: args.has("--absolute-mouse"), system_keys };
-    use cloudpc_stream_client::video::display::DecoderChoice;
+    use cgi_stream_client::video::display::DecoderChoice;
     let decoder = match args.get("--video-decoder") {
         Some("software") => DecoderChoice::Software,
         Some("hardware") => DecoderChoice::Hardware,
         _ => DecoderChoice::Auto,
     };
-    let options = DisplayOptions { title: "CloudPC".into(), width: (width as f64 * scale) as u32, height: (height as f64 * scale) as u32, fullscreen, input, decoder, stats: args.has("--performance-overlay"), vsync: args.has("--vsync") };
+    let options = DisplayOptions { title: "Cloud Gaming Indonesia".into(), width: (width as f64 * scale) as u32, height: (height as f64 * scale) as u32, fullscreen, input, decoder, stats: args.has("--performance-overlay"), vsync: args.has("--vsync") };
     Some(Display::open(options).unwrap_or_else(|e| fail(&format!("Jendela video tidak bisa dibuka: {e}"))))
 }
 
@@ -373,16 +373,16 @@ fn print_display(shown: &DisplaySummary, seconds: f64, log: &dyn Fn(&str)) {
 }
 
 
-/// Satu baris log bergaya Moonlight (`HH:MM:SS - ...`, waktu sejak program mulai), supaya aplikasi CloudPC bisa
+/// Satu baris log bergaya Moonlight (`HH:MM:SS - ...`, waktu sejak program mulai), supaya aplikasi CGI bisa
 /// membaca log ini dengan `parse_stream_log` yang sama.
 fn log_line(started: Instant, text: &str) {
     let t = started.elapsed().as_secs();
-    let line = format!("{:02}:{:02}:{:02} - CloudPC Info: {text}", t / 3600, t / 60 % 60, t % 60);
+    let line = format!("{:02}:{:02}:{:02} - CGI Info: {text}", t / 3600, t / 60 % 60, t % 60);
     println!("{line}");
     run_log::write(&line);
 }
 
-/// Salinan log tiap stream di `<data>/logs/stream-TANGGAL-JAM.log` (10 terakhir). Aplikasi CloudPC menimpa
+/// Salinan log tiap stream di `<data>/logs/stream-TANGGAL-JAM.log` (10 terakhir). Aplikasi CGI menimpa
 /// `moonlight-stream.log` tiap stream dibuka, jadi tanpa ini bukti stream yang mati hilang begitu pemain menyambung lagi
 /// (19 Nov 2026: stream mati setelah Alt+Tab dari layar penuh, lognya tertimpa). Panik juga ditulis ke sini.
 mod run_log {
@@ -464,7 +464,7 @@ fn display_numbers(shown: Option<&DisplaySummary>, seconds: f64) -> (Option<f64>
 
 
 #[cfg(windows)]
-type PlayerHandle = cloudpc_stream_client::audio::player::Player;
+type PlayerHandle = cgi_stream_client::audio::player::Player;
 #[cfg(not(windows))]
 type PlayerHandle = NoPlayer;
 
@@ -477,8 +477,8 @@ impl session::AudioSink for NoPlayer {
 
 /// Mikrofon hanya direkam bila diminta (`--microphone`; `--microphone-muted` = mulai bisu, dinyalakan dengan
 /// Ctrl+Alt+Shift+B). Tanpa mikrofon atau izin ditolak: stream tetap jalan tanpa suara pemain.
-fn open_microphone(args: &Args, log: &dyn Fn(&str)) -> Option<cloudpc_stream_client::mic::Microphone> {
-    use cloudpc_stream_client::mic::Microphone;
+fn open_microphone(args: &Args, log: &dyn Fn(&str)) -> Option<cgi_stream_client::mic::Microphone> {
+    use cgi_stream_client::mic::Microphone;
     let muted = args.has("--microphone-muted");
     let opened = if args.has("--test-mic-tone") {
         Microphone::test_tone()
@@ -505,7 +505,7 @@ fn open_player(args: &Args, with_display: bool, log: &dyn Fn(&str)) -> Option<Pl
     if !with_display || args.has("--no-audio") {
         return None;
     }
-    match cloudpc_stream_client::audio::player::Player::open() {
+    match cgi_stream_client::audio::player::Player::open() {
         Ok(player) => Some(player),
         Err(error) => {
             log(&format!("Suara tidak bisa diputar: {error}"));
@@ -535,11 +535,11 @@ fn use_sdl(args: &Args) -> bool {
     !cfg!(windows) || args.get("--frontend") == Some("sdl")
 }
 
-fn sdl_options(args: &Args, width: u32, height: u32) -> cloudpc_stream_client::frontend_sdl::SdlOptions {
-    use cloudpc_stream_client::frontend_sdl::{SdlOptions, SystemKeys};
+fn sdl_options(args: &Args, width: u32, height: u32) -> cgi_stream_client::frontend_sdl::SdlOptions {
+    use cgi_stream_client::frontend_sdl::{SdlOptions, SystemKeys};
     let scale = (1280.0 / width as f64).min(720.0 / height as f64).min(1.0);
     SdlOptions {
-        title: "CloudPC".into(),
+        title: "Cloud Gaming Indonesia".into(),
         width: (width as f64 * scale) as u32,
         height: (height as f64 * scale) as u32,
         fullscreen: matches!(args.get("--display-mode"), Some("fullscreen" | "borderless")),
@@ -605,14 +605,14 @@ struct StreamEnv<'a, V: session::VideoSink, A: session::AudioSink> {
     store: &'a Store,
     video: Option<&'a mut V>,
     audio: Option<&'a mut A>,
-    mic: Option<&'a mut cloudpc_stream_client::mic::Microphone>,
+    mic: Option<&'a mut cgi_stream_client::mic::Microphone>,
     events: &'a mut dyn FnMut(session::Event),
     stopped: &'a dyn Fn() -> bool,
     log: &'a dyn Fn(&str),
     base: &'a Args,
 }
 
-impl<V: session::VideoSink, A: session::AudioSink> cloudpc_stream_client::persist::Env for StreamEnv<'_, V, A> {
+impl<V: session::VideoSink, A: session::AudioSink> cgi_stream_client::persist::Env for StreamEnv<'_, V, A> {
     fn run(&mut self, options: &StreamOptions, stop: &mut dyn FnMut() -> bool) -> Result<session::StreamReport, String> {
         let outputs = session::Outputs {
             video: self.video.as_deref_mut().map(|v| v as &mut dyn session::VideoSink),
@@ -636,6 +636,10 @@ impl<V: session::VideoSink, A: session::AudioSink> cloudpc_stream_client::persis
         }
     }
     fn reapply(&mut self, options: &StreamOptions, words: &[String]) -> StreamOptions {
+        // Kualitas diganti dari aplikasi CGI, jadi jendela aplikasi ada di depan: naikkan lagi jendela stream.
+        if let Some(video) = self.video.as_deref_mut() {
+            video.raise();
+        }
         match stream_options(&self.base.with_overrides(words)) {
             Ok(next) => next,
             Err(e) => {

@@ -280,7 +280,7 @@ pub struct FileDecode {
 }
 
 /// Decode berkas aliran mentah (Annex B H.264/HEVC atau OBU AV1) dengan pengurai FFmpeg, untuk menguji decoder di
-/// mesin tanpa host (CI macOS, PC pemain): `cloudpc-stream-client decode-test <berkas> <codec>`.
+/// mesin tanpa host (CI macOS, PC pemain): `cgi-stream-client decode-test <berkas> <codec>`.
 pub fn decode_file(path: &std::path::Path, codec: Codec, hardware: bool) -> Result<FileDecode, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut decoder = CpuDecoder::new(codec, hardware)?;

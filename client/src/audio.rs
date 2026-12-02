@@ -1,17 +1,17 @@
 //! Fase C4. Audio: RTP -> (dekripsi AES-CBC) -> pemulihan FEC 4+2 -> Opus -> WASAPI.
 //!
 //! Rujukan: `moonlight-common-c/src/AudioStream.c`, `RtpAudioQueue.c`, dan `moonlight-qt/app/streaming/audio`.
-//! Format kawat sama dengan host CloudPC (`host/src/audio.rs`) dan Sunshine: paket data tipe 97 bernomor urut, blok
+//! Format kawat sama dengan host CGI (`host/src/audio.rs`) dan Sunshine: paket data tipe 97 bernomor urut, blok
 //! empat paket mulai dari nomor kelipatan 4, lalu dua paket paritas tipe 127 (matriks tetap NVIDIA) atas payload
 //! TERENKRIPSI. Paket yang hilang dipulihkan dari paritas; kalau tidak bisa, Opus menebak isinya (PLC) supaya suara
 //! tidak tersendat-sendat.
 
 use std::collections::BTreeMap;
 
-use cloudpc_stream_common::crypto::cbc_decrypt;
-use cloudpc_stream_proto::audio::{audio_iv, AudioFecHeader, DATA_SHARDS, FEC_HEADER_SIZE, FEC_PARITY_MATRIX, FEC_SHARDS, PACKET_TYPE_AUDIO, PACKET_TYPE_FEC};
-use cloudpc_stream_proto::fec;
-use cloudpc_stream_proto::rtp::{RtpHeader, RTP_HEADER_SIZE};
+use cgi_stream_common::crypto::cbc_decrypt;
+use cgi_stream_proto::audio::{audio_iv, AudioFecHeader, DATA_SHARDS, FEC_HEADER_SIZE, FEC_PARITY_MATRIX, FEC_SHARDS, PACKET_TYPE_AUDIO, PACKET_TYPE_FEC};
+use cgi_stream_proto::fec;
+use cgi_stream_proto::rtp::{RtpHeader, RTP_HEADER_SIZE};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -185,7 +185,7 @@ impl AudioDepacketizer {
     }
 }
 
-/// Decoder Opus stereo 48 kHz. Aliran stereo Sunshine/host CloudPC = satu aliran Opus biasa.
+/// Decoder Opus stereo 48 kHz. Aliran stereo Sunshine/host CGI = satu aliran Opus biasa.
 pub struct OpusDecoder {
     raw: *mut unsafe_libopus::OpusDecoder,
     /// Ukuran frame terakhir (sampel per kanal), dipakai untuk menebak frame yang hilang.
@@ -477,9 +477,9 @@ pub mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_common::crypto::cbc_encrypt;
-    use cloudpc_stream_proto::audio::fec_parity;
-    use cloudpc_stream_proto::rtp::RTP_VERSION_2;
+    use cgi_stream_common::crypto::cbc_encrypt;
+    use cgi_stream_proto::audio::fec_parity;
+    use cgi_stream_proto::rtp::RTP_VERSION_2;
 
     const KEY: [u8; 16] = *b"kunci-audio-uji!";
     const KEY_ID: u32 = 4242;

@@ -4,9 +4,9 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::control::encryption;
-use cloudpc_stream_proto::rtp::write_ping;
-use cloudpc_stream_proto::video::server_codec_mode;
+use cgi_stream_proto::control::encryption;
+use cgi_stream_proto::rtp::write_ping;
+use cgi_stream_proto::video::server_codec_mode;
 
 use crate::control::{ControlEvent, ControlLink};
 use crate::http;
@@ -63,6 +63,8 @@ pub trait VideoSink {
     fn status(&mut self, _network: String, _warning: Option<String>) {}
     /// Tiap detik, bersama `status`: angka ringkas satu detik terakhir (FPS diterima, Mbit/dtk, waktu pulang-pergi ms).
     fn numbers(&mut self, _fps: f64, _mbps: f64, _rtt_ms: u32) {}
+    /// Bawa jendela stream ke depan (setelah kualitas baru diterapkan di jendela yang sama).
+    fn raise(&mut self) {}
 }
 
 /// Tujuan suara yang sudah didecode (PCM float stereo 48 kHz, berselang kiri/kanan).
@@ -194,7 +196,7 @@ impl StatusWindow {
 }
 
 /// Menghitung paket video yang hilang dari penghitung IV di awal setiap paket terenkripsi (`[iv 12]...`, 8 byte
-/// pertama = nomor urut paket little-endian, naik satu per paket termasuk paritas FEC; host CloudPC dan Sunshine sama).
+/// pertama = nomor urut paket little-endian, naik satu per paket termasuk paritas FEC; host CGI dan Sunshine sama).
 /// Paket yang datang tidak berurutan tetap terhitung benar; duplikat diabaikan karena sangat jarang.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VideoLoss {
@@ -338,11 +340,11 @@ pub fn run_with(
     let connected_after = started.elapsed();
     // Timer 0,5 ms, prioritas tinggi, Wi-Fi tanpa pemindaian latar selama stream (moonlight-common-c melakukan yang sama).
     #[cfg(windows)]
-    let _mode = cloudpc_stream_common::streaming_mode::StreamingMode::enter(cloudpc_stream_common::streaming_mode::Options { host: false });
+    let _mode = cgi_stream_common::streaming_mode::StreamingMode::enter(cgi_stream_common::streaming_mode::Options { host: false });
     // macOS: tanpa App Nap selama stream, supaya jendela yang tertutup jendela lain (chat TikTok LIVE) tetap lancar dan
     // tetap bisa diambil Window Capture.
     #[cfg(target_os = "macos")]
-    let _activity = crate::macos_activity::Activity::begin("CloudPC streaming");
+    let _activity = crate::macos_activity::Activity::begin("Cloud Gaming Indonesia streaming");
     progress(format!("Kanal kontrol tersambung setelah {} ms", connected_after.as_millis()));
 
     let mut report = StreamReport { resumed: launched.resumed, codec: Some(params.codec), encryption: negotiated.encryption, packet_size, connected_after, ..Default::default() };
@@ -370,9 +372,9 @@ pub fn run_with(
         sink.start(params.codec);
     }
     let video_format = match params.codec {
-        Codec::H264 => cloudpc_stream_proto::video::format::H264,
-        Codec::Hevc => cloudpc_stream_proto::video::format::H265,
-        Codec::Av1 => cloudpc_stream_proto::video::format::AV1_MAIN8,
+        Codec::H264 => cgi_stream_proto::video::format::H264,
+        Codec::Hevc => cgi_stream_proto::video::format::H265,
+        Codec::Av1 => cgi_stream_proto::video::format::AV1_MAIN8,
     };
     emit(Event::Negotiated { width: params.width, height: params.height, fps: params.fps, video_format, bitrate_kbps: params.bitrate_kbps });
     let audio_key = (negotiated.encryption & encryption::AUDIO != 0).then_some((launched.key, launched.key_id));

@@ -1,4 +1,4 @@
-//! Pengawas (`cloudpc-stream-host supervise`) dalam mode uji: tes berjalan sebagai pengembang, bukan SYSTEM, jadi
+//! Pengawas (`cgi-stream-host supervise`) dalam mode uji: tes berjalan sebagai pengembang, bukan SYSTEM, jadi
 //! host dijalankan di sesi ini. Yang diuji: host hidup, dijalankan ulang setelah mati, ikut mati bersama pengawas,
 //! dan log masuk ke folder state. Jalur SYSTEM (pindah sesi) tidak bisa diuji dari sini.
 #![cfg(windows)]
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const HOST: &str = env!("CARGO_BIN_EXE_cloudpc-stream-host");
+const HOST: &str = env!("CARGO_BIN_EXE_cgi-stream-host");
 
 fn serverinfo(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)) else { return false };
@@ -85,7 +85,7 @@ fn supervisor_restarts_a_dead_host_and_takes_it_down_when_it_exits() {
 fn state_folder_is_locked_to_system_and_administrators() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("host_key.pem"), b"rahasia").unwrap();
-    cloudpc_stream_host::supervise::lock_state_dir(dir.path()).unwrap();
+    cgi_stream_host::supervise::lock_state_dir(dir.path()).unwrap();
 
     // SID pemegang hak, dan apakah pewarisan dari folder induk sudah diputus.
     let script = format!(

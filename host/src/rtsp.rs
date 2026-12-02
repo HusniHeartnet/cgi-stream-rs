@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use cloudpc_stream_proto::control::{encryption, Origin};
-use cloudpc_stream_proto::rtsp::{sdp_attributes, Request, Response};
+use cgi_stream_proto::control::{encryption, Origin};
+use cgi_stream_proto::rtsp::{sdp_attributes, Request, Response};
 
 use crate::nvhttp::Host;
 use crate::session::{ConfigError, StreamConfig, StreamSession};
@@ -18,7 +18,7 @@ use crate::video::VideoCapabilities;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub use cloudpc_stream_common::secure::{rtsp_read as read_sealed, rtsp_seal as seal};
+pub use cgi_stream_common::secure::{rtsp_read as read_sealed, rtsp_seal as seal};
 
 pub(crate) fn serve(host: Arc<Host>, listener: TcpListener) {
     for stream in listener.incoming().flatten() {
@@ -83,9 +83,9 @@ fn describe(video: VideoCapabilities, mic: bool) -> String {
     }
     // Opus stereo: 2 kanal, 1 stream, 1 coupled, pemetaan 0,1 (kualitas normal dan tinggi). Surround menyusul di H3.
     lines.push("a=fmtp:97 surround-params=21101".to_string());
-    // Ekstensi CloudPC: host punya keluaran mikrofon, client boleh mengirim suara pemain (`proto::mic`).
+    // Ekstensi CGI: host punya keluaran mikrofon, client boleh mengirim suara pemain (`proto::mic`).
     if mic {
-        lines.push(format!("a={}:{}", cloudpc_stream_proto::mic::SDP_ATTRIBUTE, cloudpc_stream_proto::mic::VERSION));
+        lines.push(format!("a={}:{}", cgi_stream_proto::mic::SDP_ATTRIBUTE, cgi_stream_proto::mic::VERSION));
     }
     lines.into_iter().map(|line| line + "\n").collect()
 }
@@ -141,7 +141,7 @@ fn announce(host: &Host, launch_id: u32, request: &Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_proto::rtsp::EncryptedHeader;
+    use cgi_stream_proto::rtsp::EncryptedHeader;
 
     #[test]
     fn seal_and_read_round_trip_and_reject_wrong_direction_or_key() {
@@ -164,8 +164,8 @@ mod tests {
     fn describe_requests_full_encryption_and_advertises_codecs() {
         let all = VideoCapabilities { h264: true, hevc: true, av1: true, ref_invalidation: true, probed: true };
         let sdp = describe(all, false);
-        assert!(!sdp.contains("x-cloudpc-mic"), "tanpa keluaran mikrofon host tidak menawarkannya");
-        assert_eq!(sdp_attributes(describe(all, true).as_bytes()).get("x-cloudpc-mic").map(String::as_str), Some("1"));
+        assert!(!sdp.contains("x-cgi-mic"), "tanpa keluaran mikrofon host tidak menawarkannya");
+        assert_eq!(sdp_attributes(describe(all, true).as_bytes()).get("x-cgi-mic").map(String::as_str), Some("1"));
         let attrs = sdp_attributes(sdp.as_bytes());
         assert_eq!(attrs.get("x-ss-general.encryptionSupported").map(String::as_str), Some("7"));
         assert_eq!(attrs.get("x-ss-general.encryptionRequested").map(String::as_str), Some("7"));

@@ -2,13 +2,13 @@
 //!
 //! Rujukan: `moonlight-common-c/src/ControlStream.c`. Setelah tersambung (membawa `X-SS-Connect-Data`), client
 //! mengirim permintaan IDR lalu START_B, kemudian ping tiap 100 ms. Semua pesan terenkripsi bila host menyalakan
-//! enkripsi kontrol (selalu, untuk host CloudPC).
+//! enkripsi kontrol (selalu, untuk host CGI).
 
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_common::secure::{open, seal};
-use cloudpc_stream_proto::control::{packet_type, Origin};
+use cgi_stream_common::secure::{open, seal};
+use cgi_stream_proto::control::{packet_type, Origin};
 use rusty_enet as enet;
 
 /// Moonlight membuka 0x30 kanal ENet (`CTRL_CHANNEL_COUNT`).
@@ -79,7 +79,7 @@ impl ControlLink {
     }
 
     /// Minta host berhenti merujuk frame `first..=last` (`SS_RFI_REQUEST`: dua indeks 64 bit little-endian + 8 byte nol,
-    /// sama dengan Moonlight; host CloudPC dan Sunshine membaca dua angka pertama).
+    /// sama dengan Moonlight; host CGI dan Sunshine membaca dua angka pertama).
     pub fn invalidate_reference_frames(&mut self, first: u32, last: u32) {
         let mut payload = [0u8; 24];
         payload[..8].copy_from_slice(&u64::from(first).to_le_bytes());
@@ -92,11 +92,11 @@ impl ControlLink {
         self.send(packet_type::INPUT_DATA, packet, channel, true);
     }
 
-    /// Satu paket suara mikrofon (ekstensi CloudPC, `proto::mic`): kanal sendiri, tidak dijamin sampai. Hanya dipanggil
+    /// Satu paket suara mikrofon (ekstensi CGI, `proto::mic`): kanal sendiri, tidak dijamin sampai. Hanya dipanggil
     /// untuk host yang menawarkan mikrofon.
     pub fn send_mic(&mut self, sequence: u16, opus: &[u8]) {
-        let payload = cloudpc_stream_proto::mic::encode(sequence, opus);
-        self.send(cloudpc_stream_proto::mic::PACKET_TYPE, &payload, cloudpc_stream_proto::mic::ENET_CHANNEL, false);
+        let payload = cgi_stream_proto::mic::encode(sequence, opus);
+        self.send(cgi_stream_proto::mic::PACKET_TYPE, &payload, cgi_stream_proto::mic::ENET_CHANNEL, false);
     }
 
     /// Waktu pulang-pergi ENet ke host dan variasinya (milidetik), seperti statistik Moonlight.
@@ -119,7 +119,7 @@ impl ControlLink {
                             let code = payload.get(..4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).unwrap_or(0x8003_0023);
                             events.push(ControlEvent::Terminated(code));
                         }
-                        Ok((packet_type::RUMBLE_DATA, payload)) => match cloudpc_stream_proto::control::parse_rumble(&payload) {
+                        Ok((packet_type::RUMBLE_DATA, payload)) => match cgi_stream_proto::control::parse_rumble(&payload) {
                             Some((pad, low, high)) => events.push(ControlEvent::Rumble { pad, low, high }),
                             None => events.push(ControlEvent::Message(packet_type::RUMBLE_DATA)),
                         },

@@ -1,4 +1,4 @@
-# Client stream CloudPC untuk macOS (Apple Silicon): FFmpeg ramping n8.0.1 (VideoToolbox + dav1d), build + tes, bundel
+# Penampil layar Cloud Gaming Indonesia untuk macOS (Apple Silicon): FFmpeg ramping n8.0.1 (VideoToolbox + dav1d), build + tes, bundel
 # dylib di samping program (install name @rpath, tanda tangan ad-hoc), uji decode VideoToolbox dan uji jendela + suara.
 # Workflow GitHub Actions (jalankan manual dari tab Actions atau `gh workflow run`).
 name: stream-rs-mac
@@ -40,18 +40,18 @@ jobs:
         env:
           FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-out
         run: |
-          cargo test -p cloudpc-stream-proto -p cloudpc-stream-common
-          cargo test -p cloudpc-stream-client --lib
-          cargo test -p cloudpc-stream-client --test decode_files
+          cargo test -p cgi-stream-proto -p cgi-stream-common
+          cargo test -p cgi-stream-client --lib
+          cargo test -p cgi-stream-client --test decode_files
 
       - name: Build release + bundel
         env:
           FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-out
         run: |
-          (cd stream-rs && cargo build --release -p cloudpc-stream-client)
+          (cd stream-rs && cargo build --release -p cgi-stream-client)
           OUT=stream-rs-mac
           mkdir -p $OUT
-          cp stream-rs/target/release/cloudpc-stream-client $OUT/
+          cp stream-rs/target/release/cgi-stream-client $OUT/
           cp ffmpeg-out/lib/libavcodec.62.dylib ffmpeg-out/lib/libavutil.60.dylib $OUT/
           chmod u+w $OUT/*
           # dav1d dan SDL3 dari Homebrew: salin, lalu arahkan semua rujukan ke @rpath (folder program).
@@ -64,31 +64,31 @@ jobs:
           chmod u+w $OUT/*
           install_name_tool -id @rpath/libSDL3.0.dylib $OUT/libSDL3.0.dylib
           # Hapus rpath ke folder build supaya hanya folder program yang dipakai.
-          install_name_tool -delete_rpath "$GITHUB_WORKSPACE/ffmpeg-out/lib" $OUT/cloudpc-stream-client || true
+          install_name_tool -delete_rpath "$GITHUB_WORKSPACE/ffmpeg-out/lib" $OUT/cgi-stream-client || true
           for f in $OUT/*; do echo "== $f"; otool -L "$f" | tail -n +2; done
           # Bundel hanya boleh merujuk dirinya sendiri (@rpath) dan macOS (/usr/lib, /System); rujukan lain
           # (mis. Homebrew) membuat program gagal dimuat di Mac pemain.
           if otool -L $OUT/* | grep -E "^[[:space:]]" | grep -vE "@rpath/|/usr/lib/|/System/Library/"; then
             echo "Bundel merujuk pustaka di luar bundel/macOS"; exit 1
           fi
-          codesign --force -s - $OUT/*.dylib $OUT/cloudpc-stream-client
-          cp stream-rs/LICENSE $OUT/LICENSE-cloudpc-stream.txt
+          codesign --force -s - $OUT/*.dylib $OUT/cgi-stream-client
+          cp stream-rs/LICENSE $OUT/LICENSE-cgi-stream.txt
           cp ffmpeg/COPYING.LGPLv2.1 $OUT/FFMPEG-LICENSE.txt
-          ./$OUT/cloudpc-stream-client --version
+          ./$OUT/cgi-stream-client --version
 
       - name: Uji decode dari bundel (VideoToolbox)
         run: |
           OUT=stream-rs-mac
           D=stream-rs/client/tests/data
-          ./$OUT/cloudpc-stream-client decode-test $D/testsrc.h264 H.264
-          ./$OUT/cloudpc-stream-client decode-test $D/testsrc.hevc HEVC
-          ./$OUT/cloudpc-stream-client decode-test $D/testsrc.obu AV1
-          ./$OUT/cloudpc-stream-client decode-test $D/testsrc.hevc HEVC --video-decoder software
+          ./$OUT/cgi-stream-client decode-test $D/testsrc.h264 H.264
+          ./$OUT/cgi-stream-client decode-test $D/testsrc.hevc HEVC
+          ./$OUT/cgi-stream-client decode-test $D/testsrc.obu AV1
+          ./$OUT/cgi-stream-client decode-test $D/testsrc.hevc HEVC --video-decoder software
 
       - name: Uji jendela + suara (SDL) dan tangkapan layar
         run: |
           OUT=stream-rs-mac
-          ./$OUT/cloudpc-stream-client self-test --seconds 6 > self-test.log 2>&1 &
+          ./$OUT/cgi-stream-client self-test --seconds 6 > self-test.log 2>&1 &
           PID=$!
           sleep 3
           screencapture -x self-test.png || true

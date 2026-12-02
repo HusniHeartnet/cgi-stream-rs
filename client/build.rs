@@ -14,10 +14,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("windows") => {
-            // Ikon CloudPC di exe (Explorer, taskbar) dan di jendela stream (`render.rs` memuat ikon ID 1).
-            println!("cargo:rerun-if-changed=assets/cloudpc-stream.rc");
-            println!("cargo:rerun-if-changed=assets/cloudpc.ico");
-            embed_resource::compile("assets/cloudpc-stream.rc", embed_resource::NONE).manifest_optional().expect("resource ikon");
+            // Ikon CGI di exe (Explorer, taskbar) dan di jendela stream (`render.rs` memuat ikon ID 1).
+            println!("cargo:rerun-if-changed=assets/cgi-stream.rc");
+            println!("cargo:rerun-if-changed=assets/cgi.ico");
+            embed_resource::compile("assets/cgi-stream.rc", embed_resource::NONE).manifest_optional().expect("resource ikon");
         }
         Ok("macos") => return link_macos(),
         _ => return,

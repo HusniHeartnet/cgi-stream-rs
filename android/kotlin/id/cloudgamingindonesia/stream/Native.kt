@@ -1,15 +1,15 @@
-// Client streaming CloudPC untuk Android. GPL-3.0-only (lihat LICENSE di akar repo stream-rs).
-package id.cloudpc.stream
+// Client streaming CGI untuk Android. GPL-3.0-only (lihat LICENSE di akar repo stream-rs).
+package id.cloudgamingindonesia.stream
 
 import android.view.Surface
 
 /**
- * Pustaka Rust `libcloudpc_stream.so` (crate `stream-rs/android`, modul `jni_api`). Semua fungsi yang menerima
+ * Pustaka Rust `libcgi_stream.so` (crate `stream-rs/android`, modul `jni_api`). Semua fungsi yang menerima
  * `handle` hanya boleh dipanggil selama pegangan itu belum di-`stop`; `StreamActivity` yang menjaganya.
  */
 object Native {
     init {
-        System.loadLibrary("cloudpc_stream")
+        System.loadLibrary("cgi_stream")
     }
 
     /** Pairing dengan PIN; memblokir. Teks kosong = berhasil, selain itu pesan galat. */

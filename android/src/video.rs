@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_client::input::InputPacket;
-use cloudpc_stream_client::rtsp::Codec;
-use cloudpc_stream_client::session::VideoSink;
-use cloudpc_stream_client::video::depacketize::VideoFrame;
-use cloudpc_stream_client::video::DisplayReport;
+use cgi_stream_client::input::InputPacket;
+use cgi_stream_client::rtsp::Codec;
+use cgi_stream_client::session::VideoSink;
+use cgi_stream_client::video::depacketize::VideoFrame;
+use cgi_stream_client::video::DisplayReport;
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
 use ndk::native_window::NativeWindow;
@@ -142,7 +142,7 @@ impl AndroidVideo {
         let codec = Arc::new(SharedCodec(decoder));
         self.codec = Some(Arc::clone(&codec));
         let (stop, counters, pending, idr) = (Arc::clone(&self.output_stop), Arc::clone(&self.counters), Arc::clone(&self.pending), Arc::clone(&self.idr));
-        let thread = std::thread::Builder::new().name("cloudpc-video-out".into()).spawn(move || drain(&codec, &stop, &counters, &pending, &idr));
+        let thread = std::thread::Builder::new().name("cgi-video-out".into()).spawn(move || drain(&codec, &stop, &counters, &pending, &idr));
         self.output = Some(thread.map_err(|e| format!("thread keluaran video: {e}"))?);
         Ok(())
     }

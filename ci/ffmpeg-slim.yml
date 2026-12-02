@@ -1,4 +1,4 @@
-# FFmpeg ramping untuk client stream CloudPC (stream-rs/client): hanya decoder H.264/HEVC/AV1, D3D11VA, dan dav1d
+# FFmpeg ramping untuk penampil layar Cloud Gaming Indonesia (stream-rs/client): hanya decoder H.264/HEVC/AV1, D3D11VA, dan dav1d
 # (AV1 di CPU). Versi n8.0.1 = header yang dipakai binding `client/src/video/ffi.rs`. Lisensi LGPL (tanpa komponen GPL).
 # Workflow GitHub Actions (jalankan manual dari tab Actions atau `gh workflow run`).
 name: ffmpeg-slim
@@ -51,7 +51,7 @@ jobs:
             done
           done
           cp ffmpeg/COPYING.LGPLv2.1 dist/FFMPEG-LICENSE.txt
-          echo "FFmpeg n8.0.1, configure: lihat ffmpeg-slim.yml di repo cloudpc-client" > dist/FFMPEG-SOURCE.txt
+          echo "FFmpeg n8.0.1, configure: lihat ffmpeg-slim.yml di repo cgi-client" > dist/FFMPEG-SOURCE.txt
           ls -la dist
           for f in dist/*.dll; do echo "== $f"; objdump -p "$f" | sed -n 's/.*DLL Name: //p'; done
 

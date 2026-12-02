@@ -1,12 +1,12 @@
 [package]
-name = "cloudpc-stream-common"
+name = "cgi-stream-common"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Kripto, identitas, dan pembungkus pesan terenkripsi yang dipakai host dan client"
 
 [dependencies]
-cloudpc-stream-proto = { path = "../proto" }
+cgi-stream-proto = { path = "../proto" }
 aes = "0.8"
 aes-gcm = "0.10"
 rand = "0.8"

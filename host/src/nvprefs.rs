@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use libloading::Library;
 
 /// Nama profil driver yang dibuat untuk host.
-pub const PROFILE_NAME: &str = "CloudPCStreamHost";
+pub const PROFILE_NAME: &str = "CGIStreamHost";
 const PREFERRED_PSTATE_ID: u32 = 0x1057_EB71;
 const PREFERRED_PSTATE_PREFER_MAX: u32 = 1;
 
@@ -212,9 +212,9 @@ fn check(api: &Api, status: Status, what: &str) -> Result<(), String> {
     Err(format!("{what} gagal: {status} {text}"))
 }
 
-/// Nama berkas program host yang sedang berjalan (yang dicocokkan driver), mis. `cloudpc-stream-host.exe`.
+/// Nama berkas program host yang sedang berjalan (yang dicocokkan driver), mis. `cgi-stream-host.exe`.
 pub fn current_exe_name() -> String {
-    std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "cloudpc-stream-host.exe".into())
+    std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "cgi-stream-host.exe".into())
 }
 
 /// Pastikan profil `PROFILE_NAME` ada, memuat `exe`, dan menetapkan PREFERRED_PSTATE = PREFER_MAX.
@@ -299,8 +299,8 @@ mod tests {
 
     #[test]
     fn names_are_null_terminated_utf16() {
-        let w = wide("cloudpc-stream-host.exe");
+        let w = wide("cgi-stream-host.exe");
         assert_eq!(w[0], u16::from(b'c'));
-        assert_eq!(w["cloudpc-stream-host.exe".len()], 0);
+        assert_eq!(w["cgi-stream-host.exe".len()], 0);
     }
 }

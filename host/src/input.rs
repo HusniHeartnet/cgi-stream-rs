@@ -1,7 +1,7 @@
 //! Fase H4. Input dari client -> Windows.
 //!
 //! Dua tahap supaya bisa diuji tanpa menyentuh desktop: `Translator` mengubah kejadian input (dari
-//! `cloudpc_stream_proto::input`) jadi `Action` tingkat Windows (murni data), lalu `Injector` menjalankannya dengan
+//! `cgi_stream_proto::input`) jadi `Action` tingkat Windows (murni data), lalu `Injector` menjalankannya dengan
 //! `SendInput` (keyboard/mouse) dan ViGEmBus (gamepad Xbox 360 virtual).
 //!
 //! Sunshine sekarang memakai driver HID virtual berlisensi; yang di sini mengikuti jalur `SendInput` Sunshine lama.
@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_proto::input::{Gamepad, InputEvent, KEY_FLAG_NON_NORMALIZED};
+use cgi_stream_proto::input::{Gamepad, InputEvent, KEY_FLAG_NON_NORMALIZED};
 
 /// Tombol yang ditahan mulai berulang setelah ini (Windows tidak mengulang tombol sintetis sendiri).
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(500);
@@ -400,7 +400,7 @@ impl Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_proto::input as wire;
+    use cgi_stream_proto::input as wire;
 
     const SAME: Geometry = Geometry { desktop: (1920, 1080), stream: (1920, 1080) };
 

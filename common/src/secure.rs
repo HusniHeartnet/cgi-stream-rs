@@ -3,8 +3,8 @@
 
 use std::io::{self, Read};
 
-use cloudpc_stream_proto::control::{control_iv, decode_message, encode_message, encrypted_header, packet_type, split_encrypted, Origin};
-use cloudpc_stream_proto::rtsp::{rtsp_iv, EncryptedHeader, ENCRYPTED_HEADER_SIZE};
+use cgi_stream_proto::control::{control_iv, decode_message, encode_message, encrypted_header, packet_type, split_encrypted, Origin};
+use cgi_stream_proto::rtsp::{rtsp_iv, EncryptedHeader, ENCRYPTED_HEADER_SIZE};
 
 use crate::crypto::{gcm_decrypt, gcm_encrypt};
 

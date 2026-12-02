@@ -1,17 +1,17 @@
 [package]
-name = "cloudpc-stream-android"
+name = "cgi-stream-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Client streaming CloudPC untuk Android: pustaka JNI (decode MediaCodec, suara AAudio, input sentuh)"
+description = "Client streaming CGI untuk Android: pustaka JNI (decode MediaCodec, suara AAudio, input sentuh)"
 
 [lib]
-name = "cloudpc_stream"
+name = "cgi_stream"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cloudpc-stream-client = { path = "../client" }
-cloudpc-stream-proto = { path = "../proto" }
+cgi-stream-client = { path = "../client" }
+cgi-stream-proto = { path = "../proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

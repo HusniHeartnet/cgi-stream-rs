@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use cloudpc_stream_host::video::capture::{Capture, CaptureError};
+use cgi_stream_host::video::capture::{Capture, CaptureError};
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE};
 
@@ -81,7 +81,7 @@ fn reopen_and_wait_image(capture: &mut Capture) -> Duration {
 }
 
 #[test]
-#[ignore = "mengganti resolusi layar sungguhan; jalankan manual: cargo test -p cloudpc-stream-host --test mode_change_live -- --ignored --nocapture"]
+#[ignore = "mengganti resolusi layar sungguhan; jalankan manual: cargo test -p cgi-stream-host --test mode_change_live -- --ignored --nocapture"]
 fn capture_survives_display_mode_change_without_rebuilding() {
     let original = current();
     let other = other_mode(&original);

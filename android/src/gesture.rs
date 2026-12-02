@@ -7,8 +7,8 @@
 //!
 //! Murni data masuk -> paket keluar, tanpa Android, supaya teruji di mesin pengembang.
 
-use cloudpc_stream_client::input::{channel, relative_packets, InputPacket};
-use cloudpc_stream_proto::input as wire;
+use cgi_stream_client::input::{channel, relative_packets, InputPacket};
+use cgi_stream_proto::input as wire;
 
 /// Sentuhan yang lebih singkat dari ini dan tidak bergeser = ketukan.
 pub const TAP_MS: u64 = 250;

@@ -24,6 +24,7 @@ enum Message {
     Start { codec: Codec },
     Status { network: String, warning: Option<String> },
     Rumble { pad: u16, low: u16, high: u16 },
+    Raise,
     Frame { frame: VideoFrame, received: Instant },
 }
 
@@ -253,6 +254,10 @@ impl VideoSink for Display {
     fn status(&mut self, network: String, warning: Option<String>) {
         self.post(Message::Status { network, warning });
     }
+
+    fn raise(&mut self) {
+        self.post(Message::Raise);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,6 +329,7 @@ fn run(mut renderer: Renderer, rx: Receiver<Message>, wake: &Wake, closed: &Atom
         for message in std::iter::once(first).chain(rx.try_iter()) {
             match message {
                 Message::Rumble { pad, low, high } => input::rumble(pad, low, high),
+                Message::Raise => renderer.raise(),
                 Message::Status { network: text, warning: alert } => {
                     network = text;
                     warning = alert;

@@ -1,13 +1,13 @@
 [package]
-name = "cloudpc-stream-host"
+name = "cgi-stream-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Host streaming CloudPC (pengganti Sunshine): tangkap layar, encode, kirim lewat protokol GameStream"
+description = "Host streaming CGI (pengganti Sunshine): tangkap layar, encode, kirim lewat protokol GameStream"
 
 [dependencies]
-cloudpc-stream-proto = { path = "../proto" }
-cloudpc-stream-common = { path = "../common" }
+cgi-stream-proto = { path = "../proto" }
+cgi-stream-common = { path = "../common" }
 rand = "0.8"
 rusty_enet = "0.4"
 unsafe-libopus = "0.2"

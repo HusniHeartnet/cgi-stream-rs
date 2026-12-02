@@ -1,5 +1,5 @@
 //! Tes yang BENAR-BENAR menyuntikkan input ke desktop tempat tes berjalan. Tidak ikut `cargo test` biasa:
-//! jalankan sengaja dengan `cargo test -p cloudpc-stream-host --test inject_live -- --ignored --test-threads 1`.
+//! jalankan sengaja dengan `cargo test -p cgi-stream-host --test inject_live -- --ignored --test-threads 1`.
 //! Efeknya dibuat sekecil mungkin: kursor bergeser 3 piksel lalu kembali, tombol F24 (tidak dipakai aplikasi)
 //! ditekan sesaat, dan satu gamepad Xbox 360 virtual muncul sebentar (Windows membunyikan suara perangkat).
 #![cfg(windows)]
@@ -7,7 +7,7 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use cloudpc_stream_host::input::{Action, Injector, PadState};
+use cgi_stream_host::input::{Action, Injector, PadState};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};

@@ -26,7 +26,7 @@ pub struct Identity {
 
 impl Identity {
     pub fn load_or_create(dir: &Path) -> Result<Identity, String> {
-        Identity::load_or_create_as(dir, "host", "CloudPC Stream Host")
+        Identity::load_or_create_as(dir, "host", "CGI Stream Host")
     }
 
     /// Identitas `<stem>_key.pem` + `<stem>_cert.pem` di `dir`, dibuat baru (RSA 2048, berlaku sampai 2046) bila belum ada.

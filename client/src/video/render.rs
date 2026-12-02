@@ -166,9 +166,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
 }
 
 /// Bawa jendela ke depan dan beri fokus. Proses yang dijalankan aplikasi lain tidak boleh langsung merebut fokus
-/// (SetForegroundWindow ditolak dan jendela muncul DI BELAKANG aplikasi CloudPC, ditemukan sesi #85), jadi antrean
+/// (SetForegroundWindow ditolak dan jendela muncul DI BELAKANG aplikasi CGI, ditemukan sesi #85), jadi antrean
 /// input thread ini disambungkan sebentar ke thread jendela yang sedang di depan, seperti yang dilakukan Moonlight/SDL.
-fn bring_to_front(window: HWND) {
+fn bring_to_front(window: HWND) -> bool {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     unsafe {
@@ -182,6 +182,19 @@ fn bring_to_front(window: HWND) {
         if attached {
             let _ = AttachThreadInput(ours, theirs, false);
         }
+        GetForegroundWindow() == window
+    }
+}
+
+/// Keterangan jendela yang sedang di depan (kelas + PID), untuk log saat jendela stream gagal ke depan.
+fn foreground_description() -> String {
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(window, &mut class).max(0) as usize;
+        format!("kelas {} PID {pid}", String::from_utf16_lossy(&class[..n]))
     }
 }
 
@@ -240,7 +253,15 @@ pub struct Renderer {
     /// Tunggu refresh layar saat Present (`--vsync`): tanpa robekan gambar, latensi bertambah sampai satu refresh.
     pub vsync: bool,
     pub presented: u64,
+    /// Saat jendela dibuka; jendela yang belum di depan dicoba dibawa ke depan selama `FRONT_RETRY`.
+    opened: std::time::Instant,
+    front_ok: bool,
+    front_logged: bool,
 }
+
+/// Lama mencoba ulang membawa jendela baru ke depan. Jendela bisa terbuka DI BELAKANG aplikasi CGI bila Windows
+/// menolak SetForegroundWindow (temuan pemilik 28-30 Nov 2026); aplikasi kini memberi izin (AllowSetForegroundWindow).
+const FRONT_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Renderer {
     /// Buat jendela (`title`, area klien `width`x`height`, atau layar penuh tanpa bingkai) dan device D3D11 dengan
@@ -255,10 +276,10 @@ impl Renderer {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                // Ikon CloudPC dari resource exe (ID 1, `assets/cloudpc-stream.rc`); tanpa itu ikon bawaan Windows.
+                // Ikon CGI dari resource exe (ID 1, `assets/cgi-stream.rc`); tanpa itu ikon bawaan Windows.
                 hIcon: LoadImageW(Some(instance.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default(),
                 hIconSm: LoadImageW(Some(instance.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default(),
-                // Nama kelas sama dengan jendela stream Moonlight (SDL): aplikasi CloudPC menutup stream dengan WM_CLOSE ke
+                // Nama kelas sama dengan jendela stream Moonlight (SDL): aplikasi CGI menutup stream dengan WM_CLOSE ke
                 // kelas "SDL_app" supaya statistik sempat ditulis, jadi client ini bisa langsung menggantikan Moonlight.
                 lpszClassName: WINDOW_CLASS,
                 ..Default::default()
@@ -324,7 +345,7 @@ impl Renderer {
             let swapchain = factory.CreateSwapChainForHwnd(&device, window, &desc, None, None).map_err(|e| describe("CreateSwapChainForHwnd", e))?;
             let _ = factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
 
-            let mut renderer = Renderer { window, device, context, video_device, video_context, swapchain, tearing, processor: None, fullscreen: false, windowed: None, upload: None, overlay: None, vsync: false, presented: 0 };
+            let mut renderer = Renderer { window, device, context, video_device, video_context, swapchain, tearing, processor: None, fullscreen: false, windowed: None, upload: None, overlay: None, vsync: false, presented: 0, opened: std::time::Instant::now(), front_ok: false, front_logged: false };
             if fullscreen {
                 renderer.set_fullscreen(true);
             } else {
@@ -341,7 +362,7 @@ impl Renderer {
                 }
             }
             let _ = ShowWindow(window, SW_SHOW);
-            bring_to_front(window);
+            renderer.front_ok = bring_to_front(window);
             Ok(renderer)
         }
     }
@@ -359,7 +380,7 @@ impl Renderer {
                 let r = info.rcMonitor;
                 SetWindowLongPtrW(self.window, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPos(self.window, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                bring_to_front(self.window);
+                let _ = bring_to_front(self.window);
             } else {
                 SetWindowLongPtrW(self.window, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
                 // Ukuran sebelum layar penuh; tanpa itu klien 1280x720. WM_WINDOWPOSCHANGING menyesuaikannya ke rasio stream.
@@ -433,6 +454,39 @@ impl Renderer {
         }
     }
 
+    /// Pulihkan bila diperkecil lalu bawa ke depan (setelah ganti kualitas dari aplikasi CGI, jendela aplikasi ada
+    /// di depan dan stream tertutup di belakangnya).
+    pub fn raise(&self) {
+        unsafe {
+            if IsIconic(self.window).as_bool() {
+                let _ = ShowWindow(self.window, SW_RESTORE);
+            }
+        }
+        let _ = bring_to_front(self.window);
+    }
+
+    /// Beberapa detik pertama: pastikan jendela baru benar-benar di depan; catat ke log bila gagal.
+    fn keep_front_early(&mut self) {
+        if self.front_ok || self.front_logged {
+            return;
+        }
+        if unsafe { GetForegroundWindow() } == self.window {
+            self.front_ok = true;
+            if self.opened.elapsed() > std::time::Duration::from_millis(100) {
+                eprintln!("CGI Info: Jendela stream di depan setelah {} ms", self.opened.elapsed().as_millis());
+            }
+            return;
+        }
+        if self.opened.elapsed() < FRONT_RETRY {
+            if self.opened.elapsed().as_millis() % 250 < 10 {
+                self.front_ok = bring_to_front(self.window);
+            }
+            return;
+        }
+        self.front_logged = true;
+        eprintln!("CGI Info: Jendela stream TIDAK bisa dibawa ke depan (jendela depan: {})", foreground_description());
+    }
+
     /// Minta jendela ditutup (seperti tombol X): sesi diakhiri oleh pemilik thread.
     pub fn request_close(&self) {
         CLOSE_REQUESTED.store(true, Ordering::SeqCst);
@@ -451,6 +505,7 @@ impl Renderer {
                 DispatchMessageW(&message);
             }
         }
+        self.keep_front_early();
         !CLOSE_REQUESTED.load(Ordering::SeqCst)
     }
 

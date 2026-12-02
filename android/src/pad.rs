@@ -4,8 +4,8 @@
 //! Di sini keduanya dijadikan keadaan stik Xbox (`proto::input::Gamepad`) dan kode tombol virtual Windows.
 //! Murni data, tanpa Android, supaya teruji di mesin pengembang.
 
-use cloudpc_stream_client::input::{channel, key_packet, InputPacket, Keys};
-use cloudpc_stream_proto::input::{self as wire, Gamepad};
+use cgi_stream_client::input::{channel, key_packet, InputPacket, Keys};
+use cgi_stream_proto::input::{self as wire, Gamepad};
 
 /// Bit tombol sama dengan `XINPUT_GAMEPAD_*`.
 pub mod bit {
@@ -305,7 +305,7 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudpc_stream_client::input::modifier;
+    use cgi_stream_client::input::modifier;
 
     fn pad_of(packet: &InputPacket) -> Gamepad {
         match wire::decode(&packet.data) {

@@ -6,11 +6,11 @@
 //! saat paket frame/blok berikutnya datang dianggap hilang, dan frame itu dilaporkan supaya host mengirim pengganti
 //! (invalidasi frame rujukan atau IDR). Paket yang datang setelah bloknya selesai (paritas sisa) diabaikan.
 //!
-//! Murni logika (tanpa soket/GPU), diuji dengan keluaran packetizer host CloudPC dan dengan aliran Sunshine asli.
+//! Murni logika (tanpa soket/GPU), diuji dengan keluaran packetizer host CGI dan dengan aliran Sunshine asli.
 
-use cloudpc_stream_common::crypto::gcm_decrypt;
-use cloudpc_stream_proto::fec;
-use cloudpc_stream_proto::video::{unpack_multi_fec_blocks, FecInfo, FrameType, ShortFrameHeader, VideoPacketHeader, ENC_VIDEO_PREFIX_SIZE, SHORT_FRAME_HEADER_SIZE, VIDEO_PACKET_HEADER_SIZE};
+use cgi_stream_common::crypto::gcm_decrypt;
+use cgi_stream_proto::fec;
+use cgi_stream_proto::video::{unpack_multi_fec_blocks, FecInfo, FrameType, ShortFrameHeader, VideoPacketHeader, ENC_VIDEO_PREFIX_SIZE, SHORT_FRAME_HEADER_SIZE, VIDEO_PACKET_HEADER_SIZE};
 
 use crate::u16_le;
 

@@ -1,5 +1,5 @@
 [package]
-name = "cloudpc-stream-proto"
+name = "cgi-stream-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
