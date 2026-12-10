@@ -83,6 +83,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
         const val EXTRA_BITRATE_KBPS = "bitrateKbps"
         const val EXTRA_CODEC = "codec"
         const val EXTRA_LOG_PATH = "logPath"
+        const val EXTRA_P2P = "p2p"
 
         /** Layar stream sedang ada (dibaca aplikasi CGI untuk tahu apakah stream masih terbuka). */
         @Volatile
@@ -374,6 +375,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
             ViewConfiguration.get(this).scaledTouchSlop.toFloat(),
             pointerSpeed,
             log,
+            intent.getBooleanExtra(EXTRA_P2P, false),
             holder.surface,
         )
         if (handle == 0L) {

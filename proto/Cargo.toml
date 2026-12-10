@@ -7,3 +7,5 @@ description = "Format kawat protokol GameStream (dipakai host dan client), tanpa
 
 [dependencies]
 sha2 = "0.10"
+# Dipakai p2p.rs saja (AES-GCM paket PROBE/ACK/PING). Versi sama dengan cgi-stream-common; tidak ada I/O.
+aes-gcm = "0.10"

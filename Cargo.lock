@@ -180,6 +180,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "socket2",
  "tempfile",
  "unsafe-libopus",
  "vigem-client",
@@ -190,6 +191,7 @@ dependencies = [
 name = "cgi-stream-proto"
 version = "0.0.1"
 dependencies = [
+ "aes-gcm",
  "sha2",
 ]
 

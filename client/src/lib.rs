@@ -5,6 +5,7 @@
 pub mod control;
 pub mod http;
 pub mod nvhttp;
+pub mod p2p;
 pub mod persist;
 pub mod rtsp;
 pub mod session;

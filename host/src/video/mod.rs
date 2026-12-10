@@ -16,12 +16,13 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cgi_stream_proto::p2p::Socket as P2pSocket;
 use cgi_stream_proto::rtp::read_ping;
 use cgi_stream_proto::video::server_codec_mode;
 
 use crate::control::Command;
 use crate::nvhttp::Host;
-use crate::session::{StreamConfig, StreamSession};
+use crate::session::StreamConfig;
 
 /// Client harus mengirim ping video dalam waktu ini setelah kanal kontrol tersambung.
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,21 +97,30 @@ struct Target {
 }
 
 /// Datagram ini ping yang sah untuk sesi dengan `ping_payload` tersebut?
-fn is_ping(datagram: &[u8], ping_payload: &str) -> bool {
+pub(crate) fn is_ping(datagram: &[u8], ping_payload: &str) -> bool {
     datagram.len() == 20 && read_ping(datagram).is_ok_and(|(payload, _)| payload == ping_payload.as_bytes())
 }
 
-/// Catat alamat pengirim ping sebagai tujuan video (atau audio) sesi aktif lewat `store`. Client mengulang ping
-/// tiap ±500 ms, jadi alamat yang berubah (NAT) ikut terbarui.
-pub(crate) fn listen_for_pings(host: Arc<Host>, socket: UdpSocket, store: fn(&mut StreamSession, SocketAddr)) {
-    let mut buffer = [0u8; 64];
+/// Catat alamat pengirim ping sebagai tujuan video (atau audio, menurut `which`) sesi aktif. Client mengulang ping
+/// tiap ±500 ms, jadi alamat yang berubah (NAT) ikut terbarui. Dengan p2p (`p2p::on_datagram`) soket ini juga menerima
+/// PROBE/ACK/PING bertanda dari jalur langsung; tanpa sesi p2p perilakunya sama dengan dulu.
+pub(crate) fn listen_for_pings(host: Arc<Host>, socket: UdpSocket, which: P2pSocket) {
+    // Lebih besar dari PROBE_LEN (25) dan ping (20) dengan sisa; datagram lain hanya dibaca untuk dibuang.
+    let mut buffer = [0u8; 128];
+    let name = if which == P2pSocket::Video { "video" } else { "audio" };
     loop {
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
-                if let Some(session) = host.stream.lock().unwrap().as_mut() {
-                    if is_ping(&buffer[..length], &session.ping_payload) {
-                        store(session, from);
+                let handled = match host.stream.lock().unwrap().as_mut() {
+                    Some(session) => crate::p2p::on_datagram(session, which, &buffer[..length], from),
+                    None => crate::p2p::Handled::Nothing,
+                };
+                match handled {
+                    crate::p2p::Handled::Nothing => {}
+                    crate::p2p::Handled::Reply(ack) => {
+                        let _ = socket.send_to(&ack, from);
                     }
+                    crate::p2p::Handled::PathChanged { direct } => host.log(|| format!("p2p: tujuan {name} pindah ke jalur {}", if direct { "langsung" } else { "relay" })),
                 }
             }
             // Di Windows, ICMP "port unreachable" dari client yang sudah pergi muncul sebagai galat baca.
@@ -139,7 +149,7 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket) {
     match socket.try_clone() {
         Ok(receiver) => {
             let host = host.clone();
-            thread::spawn(move || listen_for_pings(host, receiver, |session, from| session.video_client = Some(from)));
+            thread::spawn(move || listen_for_pings(host, receiver, P2pSocket::Video));
         }
         Err(e) => host.log(|| format!("video: soket tidak bisa digandakan ({e}); video tidak akan jalan")),
     }
@@ -332,7 +342,7 @@ fn stream(host: &Host, socket: &UdpSocket, target: &Target) -> Result<(), String
                 data: &encoded.data,
             };
             let skip = (u64::from(host.cfg.test_drop_video_every), u64::from(host.cfg.test_drop_video_burst.max(1)));
-            send_paced(socket, client, &packetizer.packetize(&frame), skip, &mut sent, &mut pace);
+            send_paced(socket, host.wire_addr(client), &packetizer.packetize(&frame), skip, &mut sent, &mut pace);
             if index == 1 {
                 host.log(|| format!("video: frame pertama terkirim ({} byte, IDR: {})", encoded.data.len(), encoded.idr));
             }

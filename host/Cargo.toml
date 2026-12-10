@@ -9,6 +9,7 @@ description = "Host streaming CGI (pengganti Sunshine): tangkap layar, encode, k
 cgi-stream-proto = { path = "../proto" }
 cgi-stream-common = { path = "../common" }
 rand = "0.8"
+socket2 = "0.5"
 rusty_enet = "0.4"
 unsafe-libopus = "0.2"
 rsa = { version = "0.9", features = ["sha2"] }

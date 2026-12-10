@@ -46,6 +46,8 @@ struct Params {
     codec: CodecChoice,
     hardware: Vec<Codec>,
     log_path: String,
+    /// Jalur langsung IPv6 untuk video/audio (`--p2p` di desktop); hanya bila server menyatakan sesi ini boleh.
+    p2p: bool,
 }
 
 fn string(env: &mut JNIEnv, value: &JString) -> String {
@@ -123,6 +125,7 @@ fn stream(shared: &Arc<Shared>, window: NativeWindow, p: &Params, log: &mut Log)
         codec: p.codec,
         dump_video: None,
         launch: nvhttp::LaunchExtras::default(),
+        p2p: cgi_stream_client::p2p::P2pOptions { enabled: p.p2p, ..Default::default() },
     };
     let mut video = AndroidVideo::new(Arc::clone(shared), window, p.size, p.fps, p.hardware.clone());
     let mut audio = match AndroidAudio::open() {
@@ -159,6 +162,9 @@ fn stream(shared: &Arc<Shared>, window: NativeWindow, p: &Params, log: &mut Log)
         shown.skipped,
         shown.decode_errors
     ));
+    if let Some(udp) = &report.udp {
+        log.line(&udp.summary_line(report.duration.as_secs_f64()));
+    }
     if let Some(code) = report.termination {
         log.line(&format!("Server notified termination reason: {code:#x}"));
     }
@@ -193,6 +199,7 @@ pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_start<'l>(
     touch_slop: jfloat,
     pointer_speed: jfloat,
     log_path: JString<'l>,
+    p2p: jboolean,
     surface: JObject<'l>,
 ) -> jlong {
     let params = Params {
@@ -205,6 +212,7 @@ pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_start<'l>(
         codec: parse_codec(&string(&mut env, &codec)),
         hardware: hardware_codecs(hardware),
         log_path: string(&mut env, &log_path),
+        p2p: p2p != JNI_FALSE,
     };
     // SAFETY: `env` dan `surface` berasal dari panggilan JNI ini; `surface` adalah android.view.Surface yang masih hidup
     // (Kotlin memanggil dari surfaceCreated). ANativeWindow menambah hitungan rujukannya sendiri.

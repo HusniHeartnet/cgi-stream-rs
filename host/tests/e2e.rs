@@ -34,6 +34,10 @@ struct Rig {
 }
 
 fn rig(pin_wait: Duration) -> Rig {
+    rig_with(pin_wait, "127.0.0.1", false, None)
+}
+
+fn rig_with(pin_wait: Duration, bind: &str, p2p: bool, p2p_address: Option<std::net::Ipv6Addr>) -> Rig {
     let state = tempfile::tempdir().unwrap();
     let client_dir = tempfile::tempdir().unwrap();
     let client = Identity::load_or_create(client_dir.path()).unwrap();
@@ -41,7 +45,7 @@ fn rig(pin_wait: Duration) -> Rig {
     let start = 21000 + (std::process::id() % 2000) as u16 * 10;
     for _ in 0..50 {
         let base = start + NEXT_BASE.fetch_add(30, Ordering::SeqCst);
-        let cfg = HostConfig { bind: "127.0.0.1".parse().unwrap(), base_port: base, name: "PC Uji <1>".into(), state_dir: state.path().to_path_buf(), uniqueid: None, pin_wait, verbose: false, test_drop_video_every: 0, test_drop_video_burst: 1, test_silent_audio: true, test_drop_audio_every: 0, test_record_input: true, test_rumble: false, mic: None };
+        let cfg = HostConfig { bind: bind.parse().unwrap(), base_port: base, name: "PC Uji <1>".into(), state_dir: state.path().to_path_buf(), uniqueid: None, pin_wait, verbose: false, test_drop_video_every: 0, test_drop_video_burst: 1, test_silent_audio: true, test_drop_audio_every: 0, test_record_input: true, test_rumble: false, mic: None, p2p, p2p_address };
         if let Ok(host) = nvhttp::start(cfg) {
             return Rig { host, state, client, _client_dir: client_dir };
         }
@@ -699,4 +703,184 @@ fn stop_request_ends_the_session_but_keeps_the_pairing() {
     assert_eq!(https_get(&rig, &rig.client, &format!("/serverinfo?{UID}")).0, 200);
     // Sesi baru bisa langsung dimulai lagi.
     assert!(launch(&rig).starts_with("rtspenc://"));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P2P tahap 1: jalur langsung IPv6 untuk video dan audio (atribut SDP `x-cgi-p2p`).
+// ---------------------------------------------------------------------------------------------------------
+
+use cgi_stream_proto::p2p::{self as wire_p2p, Candidate, Class, Direction, Kind, P2pKey, Receiver, Sender, Socket};
+
+fn paired_rig_with(bind: &str, p2p: bool, p2p_address: Option<std::net::Ipv6Addr>) -> Rig {
+    let rig = rig_with(Duration::from_secs(5), bind, p2p, p2p_address);
+    write_pin(rig.state.path(), "4821", "cgi-uji").unwrap();
+    assert!(pair_as_moonlight(&rig, "4821").paired);
+    rig
+}
+
+/// Jabat tangan RTSP sampai ANNOUNCE dengan `extra_sdp` tambahan. Mengembalikan atribut DESCRIBE dan payload ping.
+fn rtsp_announce_with(rig: &Rig, extra_sdp: &str) -> (std::collections::HashMap<String, String>, String) {
+    let url = launch(rig);
+    assert_eq!(rtsp_call(rig, &KEY, 1, "OPTIONS", &url, "").unwrap().status, 200);
+    let describe = rtsp_call(rig, &KEY, 2, "DESCRIBE", &url, "").unwrap();
+    let ping = rtsp_call(rig, &KEY, 3, "SETUP", "streamid=video/0/0", "").unwrap().header("X-SS-Ping-Payload").unwrap().to_string();
+    let announce = rtsp_call(rig, &KEY, 4, "ANNOUNCE", "streamid=control/13/0", &(sdp(7) + extra_sdp)).unwrap();
+    assert_eq!(announce.status, 200);
+    (sdp_attributes(&describe.payload), ping)
+}
+
+fn loopback_v6() -> Option<(UdpSocket, UdpSocket)> {
+    let (video, audio) = (UdpSocket::bind("[::1]:0").ok()?, UdpSocket::bind("[::1]:0").ok()?);
+    for socket in [&video, &audio] {
+        socket.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    }
+    Some((video, audio))
+}
+
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("menunggu: {what}");
+}
+
+fn recv_class(socket: &UdpSocket, receiver: &mut Receiver) -> Option<Class> {
+    let mut buffer = [0u8; 2048];
+    let (length, _) = socket.recv_from(&mut buffer).ok()?;
+    Some(receiver.classify(&buffer[..length]))
+}
+
+#[test]
+fn without_p2p_the_host_neither_offers_nor_accepts_it() {
+    let rig = paired_rig();
+    let (attrs, _) = rtsp_announce_with(&rig, "a=x-cgi-p2p:v=[::1]:5000;a=[::1]:5002\r\n");
+    assert!(!attrs.contains_key("x-cgi-p2p"), "host tanpa --p2p tidak menawarkan apa pun");
+    let snapshot = rig.host.stream_snapshot().unwrap();
+    assert!(!snapshot.p2p, "atribut client diabaikan");
+}
+
+#[test]
+fn p2p_is_disabled_with_a_warning_when_bind_is_not_all_interfaces() {
+    let rig = paired_rig_with("127.0.0.1", true, Some("::1".parse().unwrap()));
+    let (attrs, _) = rtsp_announce_with(&rig, "a=x-cgi-p2p:v=[::1]:5000;a=[::1]:5002\r\n");
+    assert!(!attrs.contains_key("x-cgi-p2p"));
+    assert!(!rig.host.stream_snapshot().unwrap().p2p);
+}
+
+#[test]
+fn describe_offers_the_host_address_and_announce_without_attribute_keeps_everything_on_the_relay() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some((client_video, _client_audio)) = loopback_v6() else { return };
+    let (attrs, _) = rtsp_announce_with(&rig, "");
+    let offered = Candidate::parse(attrs.get("x-cgi-p2p").expect("host --p2p menawarkan alamat")).unwrap();
+    assert_eq!((offered.video.port(), offered.audio.port()), (rig.host.ports.video, rig.host.ports.audio));
+    assert_eq!(offered.video.ip(), &std::net::Ipv6Addr::LOCALHOST);
+    assert!(!rig.host.stream_snapshot().unwrap().p2p, "client tidak mengirim atribut");
+    // Tanpa kesepakatan tidak ada PROBE.
+    let mut buffer = [0u8; 64];
+    client_video.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+    assert!(client_video.recv_from(&mut buffer).is_err());
+}
+
+#[test]
+fn a_malformed_client_attribute_falls_back_to_the_relay() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    rtsp_announce_with(&rig, "a=x-cgi-p2p:v=127.0.0.1:5000;a=[::1]:5002\r\n");
+    assert!(!rig.host.stream_snapshot().unwrap().p2p);
+}
+
+#[test]
+fn p2p_session_probes_acks_moves_to_signed_ping_and_ignores_plain_ipv6_pings() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some((client_video, client_audio)) = loopback_v6() else { return };
+    let candidate = Candidate::parse(&format!("v={};a={}", format_v6(&client_video), format_v6(&client_audio))).unwrap();
+    let (_, ping_payload) = rtsp_announce_with(&rig, &format!("{}\r\n", candidate.to_sdp_line()));
+    assert!(rig.host.stream_snapshot().unwrap().p2p);
+    let (host_video, host_audio) = (SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], rig.host.ports.video)), SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], rig.host.ports.audio)));
+
+    // 1. Host mengirim PROBE dari soket video dan audio (sumbernya port video/audio host).
+    let key = P2pKey::derive(&KEY);
+    let mut video_rx = Receiver::new(key.clone(), Direction::HostToClient, Socket::Video);
+    let mut audio_rx = Receiver::new(key.clone(), Direction::HostToClient, Socket::Audio);
+    let mut buffer = [0u8; 64];
+    let (length, from) = client_video.recv_from(&mut buffer).expect("PROBE video");
+    assert_eq!(from, host_video);
+    assert!(matches!(video_rx.classify(&buffer[..length]), Class::P2p(p) if p.kind == Kind::Probe));
+    assert!(matches!(recv_class(&client_audio, &mut audio_rx), Some(Class::P2p(p)) if p.kind == Kind::Probe));
+    // Berulang tiap 200 ms.
+    assert!(matches!(recv_class(&client_video, &mut video_rx), Some(Class::P2p(p)) if p.kind == Kind::Probe));
+
+    // 2. Client mengirim PROBE: dibalas ACK; tujuan belum berubah.
+    let mut video_tx = Sender::new(key.clone(), Direction::ClientToHost, Socket::Video);
+    let mut audio_tx = Sender::new(key.clone(), Direction::ClientToHost, Socket::Audio);
+    client_video.send_to(&video_tx.make(Kind::Probe), host_video).unwrap();
+    client_audio.send_to(&audio_tx.make(Kind::Probe), host_audio).unwrap();
+    let mut got_ack = false;
+    for _ in 0..20 {
+        if let Some(Class::P2p(p)) = recv_class(&client_video, &mut video_rx) {
+            if p.kind == Kind::Ack {
+                got_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack, "host harus membalas PROBE dengan ACK");
+    assert_eq!(rig.host.stream_snapshot().unwrap().video_client, None, "PROBE bukan ping");
+
+    // 3. Ping polos dari relay (IPv4) tetap diterima dan jadi tujuan.
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let plain: [u8; 20] = cgi_stream_proto::rtp::write_ping(ping_payload.as_bytes().try_into().unwrap(), 1);
+    relay.send_to(&plain, ("127.0.0.1", rig.host.ports.video)).unwrap();
+    wait_for("tujuan video = relay IPv4", || rig.host.stream_snapshot().unwrap().video_client == Some(relay.local_addr().unwrap()));
+
+    // 4. Ping polos lewat IPv6 asli dari soket yang BUKAN kandidat client (pengamat) diabaikan.
+    let observer = UdpSocket::bind("[::1]:0").unwrap();
+    observer.send_to(&plain, host_video).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.host.stream_snapshot().unwrap().video_client, Some(relay.local_addr().unwrap()));
+
+    // 5. PING bertanda lewat IPv6 memindahkan video; audio terpisah.
+    client_video.send_to(&video_tx.make(Kind::Ping), host_video).unwrap();
+    wait_for("tujuan video = langsung", || rig.host.stream_snapshot().unwrap().video_client == Some(client_video.local_addr().unwrap()));
+    assert_eq!(rig.host.stream_snapshot().unwrap().audio_client, None);
+    client_audio.send_to(&audio_tx.make(Kind::Ping), host_audio).unwrap();
+    wait_for("tujuan audio = langsung", || rig.host.stream_snapshot().unwrap().audio_client == Some(client_audio.local_addr().unwrap()));
+
+    // 6. Ping bertanda yang diulang (disalin pengamat) tidak mengubah apa pun, juga dari alamat lain.
+    let copied = video_tx.make(Kind::Ping);
+    client_video.send_to(&copied, host_video).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let thief = UdpSocket::bind("[::1]:0").unwrap();
+    thief.send_to(&copied, host_video).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.host.stream_snapshot().unwrap().video_client, Some(client_video.local_addr().unwrap()));
+
+    // 7. Mundur: ping polos dari relay memindahkan video kembali ke relay.
+    relay.send_to(&plain, ("127.0.0.1", rig.host.ports.video)).unwrap();
+    wait_for("tujuan video kembali ke relay", || rig.host.stream_snapshot().unwrap().video_client == Some(relay.local_addr().unwrap()));
+    assert!(wire_p2p::is_mapped_v4(&SocketAddr::from(([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1], 1))));
+}
+
+fn format_v6(socket: &UdpSocket) -> String {
+    socket.local_addr().unwrap().to_string()
+}
+
+#[test]
+fn p2p_probes_stop_when_the_session_is_replaced() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some((client_video, client_audio)) = loopback_v6() else { return };
+    let candidate = Candidate::parse(&format!("v={};a={}", format_v6(&client_video), format_v6(&client_audio))).unwrap();
+    rtsp_announce_with(&rig, &format!("{}\r\n", candidate.to_sdp_line()));
+    let (_, xml) = https_get(&rig, &rig.client, &format!("/cancel?{UID}"));
+    assert_eq!(tag(&xml, "cancel").as_deref(), Some("1"));
+    // Kuras PROBE yang sempat terkirim, lalu pastikan tidak ada lagi.
+    let mut buffer = [0u8; 64];
+    client_video.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    while client_video.recv_from(&mut buffer).is_ok() {}
+    client_video.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    assert!(client_video.recv_from(&mut buffer).is_err(), "PROBE berhenti setelah sesi berakhir");
 }

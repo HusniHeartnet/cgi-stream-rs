@@ -8,6 +8,7 @@ pub mod http;
 pub mod input;
 pub mod mic;
 pub mod nvhttp;
+pub mod p2p;
 #[cfg(windows)]
 pub mod nvprefs;
 pub mod rtsp;

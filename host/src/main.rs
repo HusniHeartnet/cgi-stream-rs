@@ -13,7 +13,7 @@ use cgi_stream_proto::ports::{Ports, BASE_PORT};
 use serde_json::json;
 
 const USAGE: &str = "Perintah:
-  cgi-stream-host run --state <folder> [--base-port N] [--bind ALAMAT] [--name NAMA] [--uniqueid ID] [--log-file FILE]
+  cgi-stream-host run --state <folder> [--base-port N] [--bind ALAMAT] [--name NAMA] [--uniqueid ID] [--log-file FILE] [--p2p]
   cgi-stream-host supervise --state <folder> [opsi run]   jalankan + awasi host; sebagai SYSTEM host masuk ke sesi pemain
   cgi-stream-host pin <4 angka> --state <folder> [--name NAMA_PERANGKAT]   titipkan PIN sekali pakai
   cgi-stream-host pin --clear --state <folder>                             buang PIN yang belum terpakai
@@ -30,6 +30,8 @@ Tambahkan --json pada pin/clients/unpair/stop untuk keluaran yang dibaca program
 Bawaan --bind 127.0.0.1 (hanya PC ini). run/supervise memasang profil driver NVIDIA host (seperti Sunshine) kecuali --no-gpu-profile.
 run --mic pico[:COM7]: terima suara mikrofon pemain dan keluarkan lewat perangkat CGI Mic (mikrofon USB);
 tanpa --mic host tidak menawarkan mikrofon ke client. --mic wav:<berkas> = tulis ke berkas (uji).
+run --p2p: tawarkan jalur langsung IPv6 untuk video dan audio (kontrol dan RTSP tetap lewat relay); butuh --bind 0.0.0.0 atau ::
+dan IPv6 global; mati bawaan. --p2p-address ADDR (uji) menimpa deteksi alamat IPv6 host.
 Hanya untuk uji (perintah run): --test-drop-video N [--test-drop-burst B], --test-drop-audio N,
 --test-silent-audio dan --test-record-input (keduanya WAJIB bila client berjalan di mesin yang sama).";
 
@@ -277,6 +279,8 @@ fn main() {
                 test_record_input: flag(&args, "--test-record-input"),
                 test_rumble: flag(&args, "--test-rumble"),
                 mic: option(&args, "--mic").map(|text| cgi_stream_host::mic::MicTarget::parse(&text).unwrap_or_else(|e| fail(&e))),
+                p2p: flag(&args, "--p2p"),
+                p2p_address: option(&args, "--p2p-address").map(|text| text.parse().unwrap_or_else(|_| fail(&format!("--p2p-address bukan alamat IPv6: {text}")))),
             };
             let host = nvhttp::start(cfg).unwrap_or_else(|e| fail(&e));
             let p = host.ports;

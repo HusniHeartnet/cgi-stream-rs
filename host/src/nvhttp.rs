@@ -62,6 +62,12 @@ pub struct HostConfig {
     pub test_rumble: bool,
     /// Keluaran suara mikrofon pemain (`--mic`). `None` = host tidak menawarkan mikrofon ke client.
     pub mic: Option<crate::mic::MicTarget>,
+    /// `--p2p`: tawarkan jalur langsung IPv6 untuk video dan audio (`crate::p2p`). Mati bawaan; hanya berlaku bila
+    /// `bind` adalah 0.0.0.0 atau `::` (selain itu dicatat sebagai peringatan dan dimatikan).
+    pub p2p: bool,
+    /// `--p2p-address` (HANYA UNTUK UJI): alamat IPv6 host yang ditawarkan, menimpa deteksi dan mengizinkan alamat
+    /// bukan-global seperti `::1`.
+    pub p2p_address: Option<std::net::Ipv6Addr>,
 }
 
 /// Dari mana permintaan datang.
@@ -119,6 +125,8 @@ pub struct Host {
     control_tx: Mutex<Sender<Command>>,
     /// Paket mikrofon dari kanal kontrol ke thread mikrofon (`None` = mikrofon tidak dinyalakan).
     mic_tx: Option<Mutex<Sender<crate::mic::MicMessage>>>,
+    /// Ada hanya bila p2p aktif (soket video/audio dual-stack).
+    pub(crate) p2p: Option<crate::p2p::P2pHost>,
 }
 
 fn random16() -> [u8; 16] {
@@ -132,6 +140,40 @@ fn normalized_ip(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(|v4| v4.to_string()).unwrap_or_else(|| v6.to_string()),
         v4 => v4.to_string(),
+    }
+}
+
+/// Soket UDP video dan audio. Tanpa p2p: seperti dulu (alamat `bind`). Dengan p2p: dual-stack `[::]` supaya satu soket
+/// melayani relay IPv4 (alamat IPv4-mapped) dan IPv6 langsung; ditambah salinan soket untuk mengirim PROBE.
+fn open_media_sockets(cfg: &HostConfig, ports: &Ports) -> Result<(UdpSocket, UdpSocket, Option<crate::p2p::P2pHost>), String> {
+    let plain = || -> Result<(UdpSocket, UdpSocket), String> {
+        let video = UdpSocket::bind((cfg.bind, ports.video)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.video))?;
+        let audio = UdpSocket::bind((cfg.bind, ports.audio)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.audio))?;
+        Ok((video, audio))
+    };
+    if !cfg.p2p {
+        let (video, audio) = plain()?;
+        return Ok((video, audio, None));
+    }
+    // Soket dual-stack mendengarkan di semua alamat, jadi hanya masuk akal bila host memang dibuka ke jaringan.
+    if !cfg.bind.is_unspecified() {
+        eprintln!("PERINGATAN: --p2p dimatikan karena --bind {} bukan 0.0.0.0 atau ::", cfg.bind);
+        let (video, audio) = plain()?;
+        return Ok((video, audio, None));
+    }
+    let dual = (|| -> std::io::Result<_> {
+        let video = crate::p2p::bind_dual_stack(ports.video)?;
+        let audio = crate::p2p::bind_dual_stack(ports.audio)?;
+        let p2p = crate::p2p::P2pHost { address_override: cfg.p2p_address, video: video.try_clone()?, audio: audio.try_clone()? };
+        Ok((video, audio, p2p))
+    })();
+    match dual {
+        Ok((video, audio, p2p)) => Ok((video, audio, Some(p2p))),
+        Err(e) => {
+            eprintln!("PERINGATAN: --p2p dimatikan karena soket IPv6 dual-stack gagal dibuka ({e})");
+            let (video, audio) = plain()?;
+            Ok((video, audio, None))
+        }
     }
 }
 
@@ -153,8 +195,7 @@ pub fn start(cfg: HostConfig) -> Result<Arc<Host>, String> {
     let bind = |port: u16| TcpListener::bind((cfg.bind, port)).map_err(|e| format!("gagal membuka {}:{port}: {e}", cfg.bind));
     let (http, https, rtsp) = (bind(ports.http)?, bind(ports.https)?, bind(ports.rtsp)?);
     let control = UdpSocket::bind((cfg.bind, ports.control)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.control))?;
-    let video = UdpSocket::bind((cfg.bind, ports.video)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.video))?;
-    let audio = UdpSocket::bind((cfg.bind, ports.audio)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.audio))?;
+    let (video, audio, p2p) = open_media_sockets(&cfg, &ports)?;
     let (control_tx, control_rx) = mpsc::channel();
     let video_caps = crate::video::capabilities();
     let (mic_tx, mic_thread) = match cfg.mic.clone() {
@@ -179,6 +220,7 @@ pub fn start(cfg: HostConfig) -> Result<Arc<Host>, String> {
         recorded_input: Mutex::new(Vec::new()),
         control_tx: Mutex::new(control_tx),
         mic_tx,
+        p2p,
     });
     host.log(|| format!("encoder: {video_caps:?}"));
     // Agent mengatur host lewat folder state (cabut perangkat, akhiri sesi); pantau perubahannya.
@@ -245,6 +287,24 @@ impl Host {
         if self.cfg.verbose {
             let seconds = crate::state::unix_now() % 86_400;
             eprintln!("[host {:02}:{:02}:{:02}Z] {}", seconds / 3600, seconds / 60 % 60, seconds % 60, message());
+        }
+    }
+
+    /// Alamat IPv6 host untuk video dan audio yang ditawarkan di DESCRIBE; `None` bila p2p mati atau tidak ada IPv6 global.
+    pub(crate) fn p2p_candidate(&self) -> Option<cgi_stream_proto::p2p::Candidate> {
+        let p2p = self.p2p.as_ref()?;
+        let ip = p2p.address_override.or_else(crate::p2p::detect_global_ipv6)?;
+        let at = |port| std::net::SocketAddrV6::new(ip, port, 0, 0);
+        Some(cgi_stream_proto::p2p::Candidate { video: at(self.ports.video), audio: at(self.ports.audio) })
+    }
+
+    /// Alamat tujuan seperti yang harus ditulis di soket video/audio: dengan p2p soketnya dual-stack, jadi IPv4 (relay)
+    /// ditulis sebagai IPv4-mapped. Tanpa p2p tidak berubah.
+    pub(crate) fn wire_addr(&self, address: std::net::SocketAddr) -> std::net::SocketAddr {
+        if self.p2p.is_some() {
+            crate::p2p::to_wire(address)
+        } else {
+            address
         }
     }
 

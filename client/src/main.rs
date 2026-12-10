@@ -31,11 +31,14 @@ gamepad XInput (--no-input = hanya menonton); --vsync, --quit-after, --audio-on-
 M mode mouse, D kecilkan, V tempel teks, K tangkap tombol sistem, S statistik (--performance-overlay = tampil sejak awal). Log bergaya Moonlight (blok Global video stats).
 --microphone: kirim suara mikrofon ke PC cloud yang punya keluaran mikrofon (--microphone-muted = mulai bisu); Ctrl+Alt+Shift+B bisu/nyala.
 --persist: jendela tetap sama saat koneksi putus (sambung ulang otomatis) dan saat ganti kualitas (baris stdin
-`quality --bitrate N --fps N --resolution WxH --video-codec C`), supaya Window Capture (TikTok LIVE, OBS) tidak hilang.";
+`quality --bitrate N --fps N --resolution WxH --video-codec C`), supaya Window Capture (TikTok LIVE, OBS) tidak hilang.
+--p2p: coba jalur langsung IPv6 untuk video dan audio bila host menawarkannya dan perangkat punya IPv6 global (kontrol tetap lewat
+relay; gagal = tetap relay). --p2p-address ADDR dan --test-p2p-drop-direct DETIK hanya untuk uji.";
 
 /// Opsi Moonlight yang berdiri sendiri (tanpa nilai).
-const FLAGS: [&str; 20] = [
+const FLAGS: [&str; 21] = [
     "--persist",
+    "--p2p",
     "--performance-overlay",
     "--no-input",
     "--no-audio",
@@ -280,6 +283,9 @@ fn main() {
             if report.mic_packets > 0 || report.mic_refused {
                 log(&format!("Ringkasan: mikrofon {} paket dikirim{}", report.mic_packets, if report.mic_refused { " (host tidak mendukung mikrofon)" } else { "" }));
             }
+            if let Some(udp) = &report.udp {
+                log(&udp.summary_line(seconds));
+            }
             print_global_stats(&report, shown.as_ref(), &log);
             match (report.termination, report.disconnected) {
                 (Some(code), _) => log(&format!("Connection terminated: {}", code as i32)),
@@ -450,6 +456,10 @@ fn print_global_stats(report: &session::StreamReport, shown: Option<&DisplaySumm
     println!("Average decoding time: {decode_ms:.2} ms");
     println!("Average frame queue delay: {queue_ms:.2} ms");
     println!("Average rendering time (including monitor V-sync latency): {render_ms:.2} ms");
+    // Hanya bila jalur langsung disepakati (baris baru, sesudah semua baris Moonlight).
+    if let Some(udp) = &report.udp {
+        println!("{}", udp.stats_line());
+    }
 }
 
 fn display_numbers(shown: Option<&DisplaySummary>, seconds: f64) -> (Option<f64>, Option<f64>, f64, f64, f64, u64) {
@@ -596,7 +606,21 @@ fn stream_options(args: &Args) -> Result<StreamOptions, String> {
         codec: parse_codec(args.get("--video-codec")),
         dump_video: args.get("--dump-video").map(std::path::PathBuf::from),
         launch: nvhttp::LaunchExtras { game_optimization: args.has("--game-optimization"), audio_on_host: args.has("--audio-on-host") },
+        p2p: p2p_options(args)?,
     })
+}
+
+/// Opsi jalur langsung IPv6 (`--p2p`, uji: `--p2p-address`, `--test-p2p-drop-direct`). Tanpa `--p2p` semuanya mati.
+fn p2p_options(args: &Args) -> Result<cgi_stream_client::p2p::P2pOptions, String> {
+    let address = match args.get("--p2p-address") {
+        None => None,
+        Some(text) => Some(text.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().map_err(|_| format!("--p2p-address bukan alamat IPv6: {text}"))?),
+    };
+    let drop_direct_after = match args.get("--test-p2p-drop-direct") {
+        None => None,
+        Some(text) => Some(Duration::from_secs_f64(text.parse::<f64>().ok().filter(|v| *v >= 0.0 && v.is_finite()).ok_or(format!("--test-p2p-drop-direct butuh angka detik, bukan \"{text}\""))?)),
+    };
+    Ok(cgi_stream_client::p2p::P2pOptions { enabled: args.has("--p2p"), address, drop_direct_after })
 }
 
 /// Jendela, suara, dan sesi untuk `persist::run_series` (Windows D3D11 dan SDL).
@@ -682,5 +706,39 @@ mod terminate {
     #[cfg(not(unix))]
     pub fn install() {
         let _ = &REQUESTED;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Args {
+        Args::parse(words.iter().map(|w| w.to_string()).collect())
+    }
+
+    #[test]
+    fn p2p_is_off_unless_asked_and_options_parse() {
+        let base = args(&["stream", "203.0.113.10", "Desktop"]);
+        assert_eq!(p2p_options(&base).unwrap(), cgi_stream_client::p2p::P2pOptions::default());
+        assert!(!stream_options(&base).unwrap().p2p.enabled);
+        // `--p2p` berdiri sendiri: kata sesudahnya tetap argumen posisi/opsi lain.
+        let on = args(&["stream", "203.0.113.10", "Desktop", "--p2p", "--bitrate", "5000", "--p2p-address", "::1", "--test-p2p-drop-direct", "2.5"]);
+        let options = stream_options(&on).unwrap();
+        assert_eq!(options.bitrate_kbps, 5000);
+        assert!(options.p2p.enabled);
+        assert_eq!(options.p2p.address, Some(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(options.p2p.drop_direct_after, Some(Duration::from_millis(2500)));
+        assert!(p2p_options(&args(&["--p2p-address", "203.0.113.1"])).is_err());
+        assert!(p2p_options(&args(&["--test-p2p-drop-direct", "x"])).is_err());
+    }
+
+    #[test]
+    fn p2p_survives_a_quality_change_in_persist_mode() {
+        let base = args(&["stream", "203.0.113.10", "Desktop", "--p2p", "--persist"]);
+        let words: Vec<String> = ["--bitrate", "3000"].iter().map(|w| w.to_string()).collect();
+        let next = stream_options(&base.with_overrides(&words)).unwrap();
+        assert_eq!(next.bitrate_kbps, 3000);
+        assert!(next.p2p.enabled, "opsi p2p ikut saat kualitas diganti di jendela yang sama");
     }
 }

@@ -15,10 +15,12 @@ object Native {
     /** Pairing dengan PIN; memblokir. Teks kosong = berhasil, selain itu pesan galat. */
     @JvmStatic external fun pair(dataDir: String, host: String, pin: String): String
 
-    /** Mulai stream ke `surface`. 0 = gagal sebelum mulai. `hardwareCodecs`: bit 1 H.264, 2 HEVC, 4 AV1. */
+    /** Mulai stream ke `surface`. 0 = gagal sebelum mulai. `hardwareCodecs`: bit 1 H.264, 2 HEVC, 4 AV1.
+     *  `p2p`: coba jalur langsung IPv6 untuk video/audio (mati bawaan; gagal = tetap lewat relay). */
     @JvmStatic external fun start(
         dataDir: String, host: String, app: String, width: Int, height: Int, fps: Int, bitrateKbps: Int,
-        codec: String, hardwareCodecs: Int, touchSlop: Float, pointerSpeed: Float, logPath: String, surface: Surface,
+        codec: String, hardwareCodecs: Int, touchSlop: Float, pointerSpeed: Float, logPath: String, p2p: Boolean,
+        surface: Surface,
     ): Long
 
     /** Akhiri stream dan bebaskan pegangan; memblokir sampai thread sesi selesai. */

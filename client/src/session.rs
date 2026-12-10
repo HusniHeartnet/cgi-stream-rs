@@ -5,12 +5,14 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use cgi_stream_proto::control::encryption;
+use cgi_stream_proto::p2p::{Candidate, Socket as P2pSocket};
 use cgi_stream_proto::rtp::write_ping;
 use cgi_stream_proto::video::server_codec_mode;
 
 use crate::control::{ControlEvent, ControlLink};
 use crate::http;
 use crate::nvhttp::{self, HostAddr};
+use crate::p2p::{self, Action as PathAction, Mode as PathMode};
 use crate::rtsp::{self, Codec, StreamParams};
 use crate::store::Store;
 use crate::audio::{AudioDepacketizer, OpusDecoder};
@@ -37,6 +39,8 @@ pub struct StreamOptions {
     /// diperiksa dengan ffprobe/ffmpeg.
     pub dump_video: Option<std::path::PathBuf>,
     pub launch: nvhttp::LaunchExtras,
+    /// Jalur langsung IPv6 untuk video/audio (ekstensi CGI, mati bawaan); lihat `crate::p2p`.
+    pub p2p: p2p::P2pOptions,
 }
 
 /// Tujuan frame video yang sudah utuh dan boleh didecode (jendela + decoder di thread lain, lihat `video::display`).
@@ -129,11 +133,46 @@ pub struct StreamReport {
     pub host_messages: u64,
     pub termination: Option<u32>,
     pub disconnected: bool,
+    /// Ringkasan jalur UDP; `None` bila p2p tidak disepakati di sesi ini (semua lewat relay seperti biasa).
+    pub udp: Option<UdpReport>,
+}
+
+/// Ringkasan jalur langsung sebuah sesi.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UdpReport {
+    pub direct_secs: f64,
+    /// Perpindahan nyata relay <-> langsung.
+    pub switches: u32,
+    pub attempts: u32,
+    pub direct_at_end: bool,
+}
+
+impl UdpReport {
+    /// Baris untuk log ringkasan.
+    pub fn summary_line(&self, total_secs: f64) -> String {
+        format!("Ringkasan: jalur UDP langsung {:.1} dari {:.1} detik, {} perpindahan, {} percobaan", self.direct_secs, total_secs, self.switches, self.attempts)
+    }
+
+    /// Baris tambahan di blok statistik (sesudah semua baris Moonlight; pembaca lama mengabaikannya).
+    pub fn stats_line(&self) -> String {
+        format!("UDP direct path time: {:.1} s ({} switches)", self.direct_secs, self.switches)
+    }
+}
+
+/// Jalur video/audio saat ini untuk overlay statistik. `Off` = P2P tidak dipakai di sesi ini (tidak ada baris tambahan).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UdpPath {
+    #[default]
+    Off,
+    Relay,
+    Direct,
 }
 
 /// Angka kumulatif sesi pada satu titik waktu (diambil tiap detik).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StatusSample {
+    /// Jalur video/audio saat ini (hanya bermakna bila `--p2p` aktif).
+    pub udp_path: UdpPath,
     pub frames: u64,
     pub frames_lost: u64,
     pub frames_recovered: u64,
@@ -183,6 +222,11 @@ impl StatusWindow {
         if let Some(ms) = host_ms {
             text.push_str(&format!("\nLatensi host: {ms:.1} ms"));
         }
+        match sample.udp_path {
+            UdpPath::Off => {}
+            UdpPath::Direct => text.push_str("\nPunched"),
+            UdpPath::Relay => text.push_str("\nRelay"),
+        }
         let poor = self.history.len() >= 3 && (frame_loss >= 5.0 || packet_loss >= 10.0 || sample.rtt.0 > 150);
         (text, poor.then(|| "Koneksi ke PC lambat: coba turunkan bitrate".to_string()))
     }
@@ -202,6 +246,10 @@ impl StatusWindow {
 pub struct VideoLoss {
     range: Option<(u64, u64)>,
     received: u64,
+    /// Paket "hilang" yang dimaafkan karena perpindahan jalur (lihat `forgive`).
+    forgiven: u64,
+    /// Nomor tertinggi saat `forgive`: paket dengan nomor di bawahnya yang datang kemudian adalah yang dimaafkan tadi.
+    forgiven_up_to: u64,
 }
 
 impl VideoLoss {
@@ -213,10 +261,25 @@ impl VideoLoss {
             Some((low, high)) => (low.min(counter), high.max(counter)),
         });
         self.received += 1;
+        // Paket yang dimaafkan lalu ternyata datang terlambat: jangan menutupi kehilangan sungguhan sesudahnya.
+        if self.forgiven > 0 && counter <= self.forgiven_up_to {
+            self.forgiven -= 1;
+        }
+    }
+
+    fn raw_lost(&self) -> u64 {
+        self.range.map_or(0, |(low, high)| (high - low + 1).saturating_sub(self.received))
     }
 
     pub fn lost(&self) -> u64 {
-        self.range.map_or(0, |(low, high)| (high - low + 1).saturating_sub(self.received))
+        self.raw_lost().saturating_sub(self.forgiven)
+    }
+
+    /// Abaikan semua lubang yang ada sekarang: dipanggil ±200 ms setelah perpindahan jalur, saat paket yang sedang
+    /// terbang di jalur lama dibuang jaringan. Kehilangan sesudahnya dihitung seperti biasa.
+    pub fn forgive(&mut self) {
+        self.forgiven = self.raw_lost();
+        self.forgiven_up_to = self.range.map_or(0, |(_, high)| high);
     }
 }
 
@@ -317,7 +380,27 @@ pub fn run_with(
         }
     };
     let client_codecs = sink.as_deref().and_then(|s| s.hardware_codecs());
-    let (params, negotiated) = rtsp::handshake(&addr.host, &launched.session_url, launched.key, |offer| {
+    // P2P (mati bawaan): soket video/audio dibuat SEBELUM RTSP, dual-stack, supaya port lokalnya bisa dikirim di ANNOUNCE.
+    // Tanpa IPv6 global atau soket gagal: p2p tidak dipakai dan semuanya seperti biasa (tidak pernah galat sesi).
+    let mut early: Option<(UdpSocket, UdpSocket)> = None;
+    let mut p2p_local: Option<rtsp::P2pLocal> = None;
+    if options.p2p.enabled && !p2p::relay_allows_p2p(ip, options.p2p.address.is_some()) {
+        progress("Jalur UDP: relay (alamat host sudah IPv6, tidak ada relay IPv4 untuk dipindah)".into());
+    } else if options.p2p.enabled {
+        match p2p::own_address(&options.p2p) {
+            None => progress("Jalur UDP: relay (tidak ada alamat IPv6 global di perangkat ini)".into()),
+            Some((own, test_mode)) => match (p2p::dual_stack_socket(UDP_RECV_BUFFER), p2p::dual_stack_socket(UDP_RECV_BUFFER)) {
+                (Ok(video), Ok(audio)) => {
+                    let port_of = |socket: &UdpSocket| socket.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let candidate = Candidate { video: std::net::SocketAddrV6::new(own, port_of(&video), 0, 0), audio: std::net::SocketAddrV6::new(own, port_of(&audio), 0, 0) };
+                    p2p_local = Some(rtsp::P2pLocal { candidate, test_mode });
+                    early = Some((video, audio));
+                }
+                (Err(e), _) | (_, Err(e)) => progress(format!("Jalur UDP: relay ({e})")),
+            },
+        }
+    }
+    let (params, negotiated) = rtsp::handshake_with(&addr.host, &launched.session_url, launched.key, p2p_local, |offer| {
         let codec = pick_codec(options.codec, info.codecs, offer, client_codecs.as_deref())?;
         let single_reference = needs_single_reference(codec, client_codecs.as_deref());
         Ok(StreamParams { width: options.width, height: options.height, fps: options.fps, bitrate_kbps: options.bitrate_kbps, codec, packet_size, single_reference })
@@ -333,9 +416,29 @@ pub fn run_with(
         if negotiated.offer.ref_invalidation && !params.single_reference { "invalidasi frame rujukan" } else { "IDR" }
     ));
 
-    let video_target = SocketAddr::new(ip, negotiated.video_port);
-    let audio_target = SocketAddr::new(ip, negotiated.audio_port);
-    let (video, audio) = (udp_to(video_target)?, udp_to(audio_target)?);
+    let dual = early.is_some();
+    let mut video_target = SocketAddr::new(ip, negotiated.video_port);
+    let mut audio_target = SocketAddr::new(ip, negotiated.audio_port);
+    let (video, audio) = match early {
+        Some(sockets) => {
+            // Soket dual-stack: relay IPv4 dikirimi lewat alamat IPv4-mapped.
+            video_target = p2p::dual_target(video_target);
+            audio_target = p2p::dual_target(audio_target);
+            sockets
+        }
+        None => (udp_to(video_target)?, udp_to(audio_target)?),
+    };
+    let mut direct = match (dual, negotiated.p2p) {
+        (true, Some(host)) => {
+            progress("Jalur UDP: relay (mencoba jalur langsung IPv6)".into());
+            Some(p2p::Runtime::new(&launched.key, host, options.p2p.drop_direct_after, Duration::ZERO))
+        }
+        (true, None) => {
+            progress(format!("Jalur UDP: relay ({})", if negotiated.offer.p2p.is_some() { "alamat host tidak layak untuk jalur langsung" } else { "host tidak menawarkan jalur langsung" }));
+            None
+        }
+        _ => None,
+    };
     let mut link = ControlLink::connect(SocketAddr::new(ip, negotiated.control_port), negotiated.connect_data, launched.key, Duration::from_secs(10))?;
     let connected_after = started.elapsed();
     // Timer 0,5 ms, prioritas tinggi, Wi-Fi tanpa pemindaian latar selama stream (moonlight-common-c melakukan yang sama).
@@ -426,6 +529,11 @@ pub fn run_with(
             if let Some(sink) = sink.as_deref_mut() {
                 let lost_packets = if video_encrypted { loss.lost() } else { 0 };
                 let sample = StatusSample {
+                    udp_path: match direct.as_ref() {
+                        None => UdpPath::Off,
+                        Some(runtime) if runtime.mode() == PathMode::Direct => UdpPath::Direct,
+                        Some(_) => UdpPath::Relay,
+                    },
                     frames: depacketizer.stats().frames,
                     frames_lost: depacketizer.stats().frames_lost,
                     frames_recovered: depacketizer.stats().frames_recovered,
@@ -452,17 +560,54 @@ pub fn run_with(
             next_ping = now + Duration::from_millis(100);
         }
         // Ping ke port video dan audio: dari situ host tahu ke mana aliran dikirim (juga menembus NAT).
+        // Jalur langsung: PROBE, ping bertanda, dan pindah/mundur (aksi murni dari `p2p::PathMachine`).
+        let since = now.duration_since(start);
+        if let Some(runtime) = direct.as_mut() {
+            for action in runtime.tick(since, &video, &audio) {
+                match action {
+                    PathAction::SwitchedToDirect => {
+                        progress("Jalur UDP: langsung".into());
+                        next_video_ping = now + UDP_PING_INTERVAL;
+                        next_audio_ping = now + UDP_PING_INTERVAL + UDP_PING_INTERVAL / 2;
+                    }
+                    PathAction::SwitchedToRelay(reason) => {
+                        progress(format!("Jalur UDP: relay ({reason})"));
+                        // Ping polos ke relay segera, supaya host kembali ke alamat relay.
+                        next_video_ping = now;
+                        next_audio_ping = now + UDP_PING_INTERVAL / 2;
+                    }
+                    PathAction::ProbeFailed => progress("Jalur UDP: relay (jalur langsung tidak menjawab)".into()),
+                    PathAction::ForgiveLoss => loss.forgive(),
+                    PathAction::SendProbes | PathAction::SendDirectPing => {}
+                }
+            }
+        }
+        let direct_mode = direct.as_ref().is_some_and(|r| r.mode() == PathMode::Direct);
         if now >= next_video_ping {
-            video_ping_seq += 1;
-            let _ = video.send_to(&write_ping(&negotiated.ping_payload, video_ping_seq), video_target);
+            match direct.as_mut().filter(|_| direct_mode) {
+                Some(runtime) => runtime.send_ping(P2pSocket::Video, &video),
+                None => {
+                    video_ping_seq += 1;
+                    let _ = video.send_to(&write_ping(&negotiated.ping_payload, video_ping_seq), video_target);
+                }
+            }
             next_video_ping = now + UDP_PING_INTERVAL;
         }
         if now >= next_audio_ping {
-            audio_ping_seq += 1;
-            let _ = audio.send_to(&write_ping(&negotiated.ping_payload, audio_ping_seq), audio_target);
+            match direct.as_mut().filter(|_| direct_mode) {
+                Some(runtime) => runtime.send_ping(P2pSocket::Audio, &audio),
+                None => {
+                    audio_ping_seq += 1;
+                    let _ = audio.send_to(&write_ping(&negotiated.ping_payload, audio_ping_seq), audio_target);
+                }
+            }
             next_audio_ping = now + UDP_PING_INTERVAL;
         }
-        while let Ok((length, _)) = video.recv_from(&mut buffer) {
+        while let Ok((length, source)) = video.recv_from(&mut buffer) {
+            // Paket p2p (PROBE/ACK) dan datagram yang dibuang tidak boleh menyentuh VideoLoss, depacketizer, atau statistik.
+            if direct.as_mut().is_some_and(|r| !r.datagram(P2pSocket::Video, &video, source, &buffer[..length], since)) {
+                continue;
+            }
             if report.video_packets == 0 {
                 emit(Event::FirstVideoPacket(started.elapsed()));
             }
@@ -508,7 +653,10 @@ pub fn run_with(
                 }
             }
         }
-        while let Ok((length, _)) = audio.recv_from(&mut buffer) {
+        while let Ok((length, source)) = audio.recv_from(&mut buffer) {
+            if direct.as_mut().is_some_and(|r| !r.datagram(P2pSocket::Audio, &audio, source, &buffer[..length], since)) {
+                continue;
+            }
             report.audio_packets += 1;
             for frame in audio_depacketizer.push(&buffer[..length]) {
                 if let (Some(decoder), Some(sink)) = (opus.as_mut(), audio_sink.as_deref_mut()) {
@@ -564,6 +712,10 @@ pub fn run_with(
     report.host_latency_range_ms = (latency_frames > 0).then(|| (f64::from(latency_min) / 10.0, f64::from(latency_max) / 10.0));
     report.network_rtt_ms = (rtt_samples > 0).then(|| (rtt_sum as f64 / rtt_samples as f64, rtt_var_sum as f64 / rtt_samples as f64));
     report.audio = audio_depacketizer.stats();
+    if let Some(runtime) = direct.as_ref() {
+        let stats = runtime.stats(start.elapsed());
+        report.udp = Some(UdpReport { direct_secs: stats.direct_secs, switches: stats.switches, attempts: stats.attempts, direct_at_end: stats.direct_now });
+    }
     if let Some(mut file) = dump {
         std::io::Write::flush(&mut file).map_err(|e| format!("menulis video: {e}"))?;
     }
@@ -581,6 +733,15 @@ mod tests {
         let mut bytes = counter.to_le_bytes().to_vec();
         bytes.extend_from_slice(&[0, 0, 0, b'V', 9, 9]);
         bytes
+    }
+
+    #[test]
+    fn overlay_shows_the_udp_path_only_when_p2p_is_in_use() {
+        let params = StreamParams { width: 1920, height: 1080, fps: 60, bitrate_kbps: 20_000, codec: Codec::Hevc, packet_size: 1392, single_reference: false };
+        let text_for = |path: UdpPath| StatusWindow::default().update(StatusSample { udp_path: path, rtt: (20, 2), ..Default::default() }, &params).0;
+        assert!(!text_for(UdpPath::Off).contains("Punched") && !text_for(UdpPath::Off).contains("Relay"), "tanpa p2p overlay tidak berubah");
+        assert!(text_for(UdpPath::Direct).ends_with("\nPunched"), "{}", text_for(UdpPath::Direct));
+        assert!(text_for(UdpPath::Relay).ends_with("\nRelay"));
     }
 
     #[test]
@@ -628,6 +789,71 @@ mod tests {
         }
         loss.record(&[1, 2, 3]);
         assert_eq!(loss.lost(), 3, "8, 10, 11 tidak pernah tiba");
+    }
+
+    #[test]
+    fn forgiving_loss_hides_the_switch_gap_but_not_later_loss() {
+        let mut loss = VideoLoss::default();
+        for counter in [1, 2, 3, 7, 8] {
+            loss.record(&packet(counter));
+        }
+        assert_eq!(loss.lost(), 3, "4, 5, 6 hilang saat pindah jalur");
+        loss.forgive();
+        assert_eq!(loss.lost(), 0);
+        loss.record(&packet(9));
+        loss.record(&packet(12)); // 10 dan 11 hilang sungguhan
+        assert_eq!(loss.lost(), 2);
+        // Paket yang dimaafkan datang terlambat: hitungan tidak boleh menutupi kehilangan berikutnya.
+        loss.record(&packet(5));
+        loss.record(&packet(13));
+        loss.record(&packet(15));
+        assert_eq!(loss.lost(), 3, "10, 11, 14");
+    }
+
+    /// Meniru dua baris di `run_with`: datagram baru diteruskan ke VideoLoss/depacketizer hanya bila `datagram()` bilang media.
+    #[test]
+    fn p2p_datagrams_never_reach_loss_counters_or_audio_stats() {
+        use cgi_stream_proto::p2p::{Direction, Kind, P2pKey, Sender, PROBE_LEN};
+        let Ok(sock) = UdpSocket::bind("[::1]:0") else { return };
+        let Ok(host_sock) = UdpSocket::bind("[::1]:0") else { return };
+        let Ok(host_audio) = UdpSocket::bind("[::1]:0") else { return };
+        let (host_addr, audio_addr) = (host_sock.local_addr().unwrap(), host_audio.local_addr().unwrap());
+        let cand = |a: SocketAddr| match a {
+            SocketAddr::V6(v6) => v6,
+            _ => unreachable!(),
+        };
+        let rikey = [5u8; 16];
+        let mut runtime = p2p::Runtime::new(&rikey, Candidate { video: cand(host_addr), audio: cand(audio_addr) }, None, Duration::ZERO);
+        let key = P2pKey::derive(&rikey);
+        let mut video_tx = Sender::new(key.clone(), Direction::HostToClient, P2pSocket::Video);
+        let mut audio_tx = Sender::new(key, Direction::HostToClient, P2pSocket::Audio);
+        let mut loss = VideoLoss::default();
+        let mut audio = AudioDepacketizer::new(None);
+        let mut video_media = 0;
+        let mut feed_video = |runtime: &mut p2p::Runtime, data: &[u8]| {
+            if runtime.datagram(P2pSocket::Video, &sock, host_addr, data, Duration::from_millis(1)) {
+                loss.record(data);
+                video_media += 1;
+            }
+        };
+        // Video asli (penghitung 1, 2, 4) diselingi PROBE/ACK/PING sah: lubang 3 tetap satu, bukan karena paket p2p.
+        feed_video(&mut runtime, &packet(1));
+        feed_video(&mut runtime, &video_tx.make(Kind::Probe));
+        feed_video(&mut runtime, &packet(2));
+        feed_video(&mut runtime, &video_tx.make(Kind::Ack));
+        feed_video(&mut runtime, &video_tx.make(Kind::Ping));
+        feed_video(&mut runtime, &packet(4));
+        assert_eq!((video_media, loss.lost()), (3, 1));
+        // Audio: paket p2p tidak menambah hitungan AudioDepacketizer (packets/invalid).
+        let before = audio.stats();
+        for data in [audio_tx.make(Kind::Probe), audio_tx.make(Kind::Ack)] {
+            assert_eq!(data.len(), PROBE_LEN);
+            if runtime.datagram(P2pSocket::Audio, &sock, audio_addr, &data, Duration::from_millis(2)) {
+                audio.push(&data);
+            }
+        }
+        let after = audio.stats();
+        assert_eq!((before.packets, before.invalid), (after.packets, after.invalid));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use cgi_stream_common::secure::{rtsp_read, rtsp_seal};
 use cgi_stream_proto::control::{client_feature, encryption, Origin};
+use cgi_stream_proto::p2p::Candidate;
 use cgi_stream_proto::rtsp::{sdp_attributes, Request, Response};
 
 use crate::http;
@@ -53,6 +54,8 @@ pub struct HostOffer {
     pub av1: bool,
     /// Host punya keluaran mikrofon (ekstensi CGI); Sunshine asli tidak pernah menyatakannya.
     pub mic: bool,
+    /// Kandidat jalur langsung IPv6 milik host (ekstensi CGI `x-cgi-p2p`); Sunshine asli tidak pernah menyatakannya.
+    pub p2p: Option<Candidate>,
 }
 
 /// Hasil jabat tangan: port aliran dan data yang dibawa client ke sana.
@@ -65,6 +68,9 @@ pub struct Negotiated {
     pub control_port: u16,
     pub ping_payload: [u8; 16],
     pub connect_data: u32,
+    /// Kandidat host yang dipakai bila p2p disepakati: client MENGIRIM kandidatnya di ANNOUNCE (host menawarkan dan
+    /// kandidatnya layak). `None` = semua tetap lewat relay seperti biasa.
+    pub p2p: Option<Candidate>,
 }
 
 /// `rtspenc://alamat:port` atau `rtsp://alamat:port` -> (terenkripsi, port).
@@ -83,6 +89,11 @@ pub fn parse_session_url(url: &str) -> Result<(bool, u16), String> {
 
 /// SDP yang dikirim di ANNOUNCE. Atribut dan nilainya mengikuti `SdpGenerator.c` untuk host generasi 7 (Sunshine).
 pub fn build_sdp(params: &StreamParams, encryption: u32, host: &str) -> String {
+    build_sdp_with(params, encryption, host, None)
+}
+
+/// Seperti `build_sdp`, dengan atribut `x-cgi-p2p` (alamat + port LOKAL soket video/audio client) bila `p2p` ada.
+pub fn build_sdp_with(params: &StreamParams, encryption: u32, host: &str, p2p: Option<&Candidate>) -> String {
     let fps = params.fps.to_string();
     let bitrate = params.bitrate_kbps.to_string();
     let codec = (params.codec as u32).to_string();
@@ -134,6 +145,9 @@ pub fn build_sdp(params: &StreamParams, encryption: u32, host: &str) -> String {
     for (name, value) in attributes {
         sdp.push_str(&format!("a={name}:{value} \r\n"));
     }
+    if let Some(candidate) = p2p {
+        sdp.push_str(&format!("a={}:{} \r\n", cgi_stream_proto::p2p::SDP_ATTRIBUTE, candidate.to_sdp_value()));
+    }
     sdp.push_str("t=0 0\r\nm=video 47998  \r\n");
     sdp
 }
@@ -149,6 +163,8 @@ fn parse_offer(sdp: &[u8]) -> HostOffer {
         hevc: text.contains("sprop-parameter-sets=AAAAAU"),
         av1: text.contains("AV1/90000"),
         mic: attrs.contains_key(cgi_stream_proto::mic::SDP_ATTRIBUTE),
+        // Atribut rusak = host dianggap tidak menawarkan p2p (tidak pernah galat sesi).
+        p2p: attrs.get(cgi_stream_proto::p2p::SDP_ATTRIBUTE).and_then(|v| Candidate::parse(v).ok()),
     }
 }
 
@@ -217,6 +233,20 @@ fn server_port(response: &Response) -> Result<u16, String> {
 
 /// Jabat tangan lengkap. `choose` dipanggil setelah DESCRIBE untuk menyesuaikan pilihan dengan kemampuan host.
 pub fn handshake(host: &str, session_url: &str, key: [u8; 16], choose: impl FnOnce(&HostOffer) -> Result<StreamParams, String>) -> Result<(StreamParams, Negotiated), String> {
+    handshake_with(host, session_url, key, None, choose)
+}
+
+/// Opsi p2p untuk jabat tangan: kandidat LOKAL client (alamat + port soket video/audio yang sudah dibuka) dan apakah mode
+/// uji (kandidat host yang bukan global tetap diterima).
+#[derive(Debug, Clone, Copy)]
+pub struct P2pLocal {
+    pub candidate: Candidate,
+    pub test_mode: bool,
+}
+
+/// Seperti `handshake`. Dengan `p2p`, atribut `x-cgi-p2p` dikirim di ANNOUNCE HANYA bila host menawarkannya dan
+/// kandidat host layak; kalau tidak, ANNOUNCE persis seperti biasa dan `Negotiated::p2p` kosong.
+pub fn handshake_with(host: &str, session_url: &str, key: [u8; 16], p2p: Option<P2pLocal>, choose: impl FnOnce(&HostOffer) -> Result<StreamParams, String>) -> Result<(StreamParams, Negotiated), String> {
     let (encrypted, port) = parse_session_url(session_url)?;
     let mut rtsp = Rtsp { host, port, key: encrypted.then_some(key), seq: 0, target: session_url, session: None };
     let target = rtsp.target;
@@ -237,9 +267,22 @@ pub fn handshake(host: &str, session_url: &str, key: [u8; 16], choose: impl FnOn
     let ping_text = video.header("X-SS-Ping-Payload").or(audio.header("X-SS-Ping-Payload")).ok_or("host tidak memberi X-SS-Ping-Payload (Sunshine terlalu lama?)")?;
     let ping_payload: [u8; 16] = ping_text.as_bytes().try_into().map_err(|_| "X-SS-Ping-Payload bukan 16 karakter")?;
     let connect_data = control.header("X-SS-Connect-Data").and_then(|v| v.parse::<u32>().ok()).ok_or("host tidak memberi X-SS-Connect-Data")?;
-    let negotiated = Negotiated { offer, encryption, audio_port: server_port(&audio)?, video_port: server_port(&video)?, control_port: server_port(&control)?, ping_payload, connect_data };
+    let agreed = match (p2p, offer.p2p) {
+        (Some(local), Some(theirs)) if crate::p2p::host_usable(&theirs, local.test_mode) => Some((local.candidate, theirs)),
+        _ => None,
+    };
+    let negotiated = Negotiated {
+        offer,
+        encryption,
+        audio_port: server_port(&audio)?,
+        video_port: server_port(&video)?,
+        control_port: server_port(&control)?,
+        ping_payload,
+        connect_data,
+        p2p: agreed.map(|(_, theirs)| theirs),
+    };
 
-    let sdp = build_sdp(&params, encryption, host).into_bytes();
+    let sdp = build_sdp_with(&params, encryption, host, agreed.as_ref().map(|(mine, _)| mine)).into_bytes();
     let length = sdp.len().to_string();
     rtsp.call("ANNOUNCE", "streamid=control/13/0", &[("Content-type", "application/sdp".into()), ("Content-length", length)], sdp)?;
     rtsp.call("PLAY", "/", &[], Vec::new())?;
@@ -309,9 +352,26 @@ mod tests {
     }
 
     #[test]
+    fn p2p_attribute_is_only_in_announce_when_given_and_host_offer_is_parsed() {
+        let params = StreamParams { width: 1280, height: 720, fps: 60, bitrate_kbps: 8000, codec: Codec::Hevc, packet_size: 1024, single_reference: false };
+        // Bawaan: SDP tanpa atribut baru, persis seperti sebelum p2p ada.
+        assert_eq!(build_sdp(&params, 7, "203.0.113.10"), build_sdp_with(&params, 7, "203.0.113.10", None));
+        assert!(!build_sdp(&params, 7, "203.0.113.10").contains("x-cgi-p2p"));
+        let mine = Candidate::parse("v=[2402:1::2]:50001;a=[2402:1::2]:50002").unwrap();
+        let sdp = build_sdp_with(&params, 7, "203.0.113.10", Some(&mine));
+        assert_eq!(Candidate::parse(&sdp_map(&sdp)["x-cgi-p2p"]).unwrap(), mine, "nilai selamat dari sdp_attributes");
+        // Atribut host dibaca dari DESCRIBE; atribut rusak = tidak ditawarkan.
+        let offer = parse_offer(format!("a=x-ss-general.encryptionSupported:7\r\n{} \r\n", mine.to_sdp_line()).as_bytes());
+        assert_eq!(offer.p2p, Some(mine));
+        assert_eq!(parse_offer(b"a=x-cgi-p2p:v=[2402::1]:9\r\n").p2p, None, "kunci a hilang");
+        assert_eq!(parse_offer(b"a=x-cgi-p2p:v=203.0.113.1:9;a=203.0.113.1:9\r\n").p2p, None);
+        assert_eq!(parse_offer(b"a=x-ss-general.encryptionSupported:7\r\n").p2p, None);
+    }
+
+    #[test]
     fn host_offer_from_describe() {
         let sunshine = b"a=x-ss-general.featureFlags:3\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:1\na=x-nv-video[0].refPicInvalidation:1\nsprop-parameter-sets=AAAAAU\na=rtpmap:98 AV1/90000\n";
-        assert_eq!(parse_offer(sunshine), HostOffer { encryption_supported: 7, encryption_requested: 1, ref_invalidation: true, hevc: true, av1: true, mic: false });
+        assert_eq!(parse_offer(sunshine), HostOffer { encryption_supported: 7, encryption_requested: 1, ref_invalidation: true, hevc: true, av1: true, mic: false, p2p: None });
         assert!(parse_offer(b"a=x-ss-general.encryptionSupported:7\na=x-cgi-mic:1\n").mic, "host dengan keluaran mikrofon");
         assert_eq!(parse_offer(b"a=x-ss-general.encryptionSupported:5\n"), HostOffer { encryption_supported: 5, ..Default::default() });
     }

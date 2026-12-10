@@ -82,6 +82,10 @@ pub fn global_stats(report: &StreamReport, shown: Option<&DisplayReport>) -> Str
         format!("Average frame queue delay: {queue_ms:.2} ms"),
         format!("Average rendering time (including monitor V-sync latency): {render_ms:.2} ms"),
     ]
+    .into_iter()
+    // Hanya bila jalur langsung disepakati: baris baru sesudah semua baris Moonlight.
+    .chain(report.udp.as_ref().map(|udp| udp.stats_line()))
+    .collect::<Vec<_>>()
     .join("\n")
 }
 
@@ -113,6 +117,15 @@ mod tests {
         ] {
             assert!(text.contains(expected), "tidak ada `{expected}` di:\n{text}");
         }
+    }
+
+    #[test]
+    fn udp_path_line_only_appears_when_p2p_was_negotiated() {
+        let mut report = StreamReport { duration: Duration::from_secs(11), connected_after: Duration::from_secs(1), ..Default::default() };
+        assert!(!global_stats(&report, None).contains("UDP direct path"), "tanpa p2p blok statistik persis seperti dulu");
+        report.udp = Some(cgi_stream_client::session::UdpReport { direct_secs: 7.5, switches: 2, attempts: 1, direct_at_end: true });
+        let text = global_stats(&report, None);
+        assert!(text.ends_with("UDP direct path time: 7.5 s (2 switches)"), "{text}");
     }
 
     #[test]

@@ -265,7 +265,7 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket) {
     match socket.try_clone() {
         Ok(receiver) => {
             let host = host.clone();
-            thread::spawn(move || crate::video::listen_for_pings(host, receiver, |session, from| session.audio_client = Some(from)));
+            thread::spawn(move || crate::video::listen_for_pings(host, receiver, cgi_stream_proto::p2p::Socket::Audio));
         }
         Err(e) => host.log(|| format!("audio: soket tidak bisa digandakan ({e}); audio tidak akan jalan")),
     }
@@ -321,7 +321,7 @@ fn stream(host: &Host, socket: &UdpSocket, target: &Target) -> Result<(), String
             if drop_every != 0 && sent.is_multiple_of(drop_every) {
                 continue;
             }
-            let _ = socket.send_to(&datagram, client);
+            let _ = socket.send_to(&datagram, host.wire_addr(client));
         }
         Ok(())
     };

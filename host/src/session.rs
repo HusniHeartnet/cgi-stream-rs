@@ -137,6 +137,8 @@ pub struct StreamSession {
     pub out_seq: u32,
     /// Jumlah pesan kontrol sah yang diterima, per tipe.
     pub messages: BTreeMap<u16, u32>,
+    /// Jalur langsung IPv6 yang disepakati lewat atribut SDP `x-cgi-p2p` (`None` = semuanya lewat relay seperti biasa).
+    pub p2p: Option<crate::p2p::P2pSession>,
 }
 
 /// Salinan keadaan sesi untuk log dan tes.
@@ -146,11 +148,16 @@ pub struct StreamSnapshot {
     pub config: StreamConfig,
     pub control_connected: bool,
     pub messages: BTreeMap<u16, u32>,
+    /// Tujuan video dan audio saat ini (sudah dinormalkan: relay IPv4 tampil sebagai IPv4).
+    pub video_client: Option<std::net::SocketAddr>,
+    pub audio_client: Option<std::net::SocketAddr>,
+    /// Sesi ini menyepakati jalur langsung.
+    pub p2p: bool,
 }
 
 impl StreamSession {
     pub fn snapshot(&self) -> StreamSnapshot {
-        StreamSnapshot { client_name: self.client_name.clone(), config: self.config.clone(), control_connected: self.peer.is_some(), messages: self.messages.clone() }
+        StreamSnapshot { client_name: self.client_name.clone(), config: self.config.clone(), control_connected: self.peer.is_some(), messages: self.messages.clone(), video_client: self.video_client, audio_client: self.audio_client, p2p: self.p2p.is_some() }
     }
 }
 
