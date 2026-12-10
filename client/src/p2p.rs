@@ -8,6 +8,7 @@
 //! - alat kecil: deteksi IPv6 sendiri, soket dual-stack, pemetaan alamat.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cgi_stream_proto::p2p::{self as wire, Candidate, Class, Direction, Kind, P2pKey, Receiver, Sender, Socket};
@@ -41,6 +42,21 @@ pub struct P2pOptions {
     /// `--test-p2p-drop-direct DETIK` (uji): buang semua datagram dari alamat langsung host mulai sekian detik setelah
     /// jalur langsung siap, untuk menguji mundur.
     pub drop_direct_after: Option<Duration>,
+    /// `--test-p2p-toggle S1,S2,...` (uji): detik-detik setelah stream mulai saat pintasan ganti jalur "ditekan" otomatis.
+    pub test_toggle_at: Vec<Duration>,
+}
+
+/// Permintaan pemain (Ctrl+Alt+Shift+P) untuk mengganti jalur langsung/relay. Dipasang oleh jendela, diambil loop sesi.
+static TOGGLE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Minta penggantian jalur (dipanggil penangan pintasan di jendela).
+pub fn request_toggle() {
+    TOGGLE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Ambil (dan hapus) permintaan penggantian jalur; `true` sekali per permintaan.
+pub fn take_toggle() -> bool {
+    TOGGLE_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// Alamat IPv6 global sendiri lewat trik "UDP connect": tidak ada paket yang dikirim, OS hanya memilih alamat asal rute ke
@@ -135,6 +151,8 @@ pub enum Action {
     ProbeFailed,
     /// 200 ms setelah perpindahan: lupakan "paket hilang" yang muncul karena perpindahan.
     ForgiveLoss,
+    /// Pemain menyalakan jalur langsung lagi: percobaan baru dimulai (PROBE dikirim pada tick berikutnya).
+    ProbingByPlayer,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -152,7 +170,12 @@ pub struct PathStats {
 #[derive(Debug, Clone)]
 pub struct PathMachine {
     mode: Mode,
+    /// Percobaan sejak batas terakhir (batas `MAX_ATTEMPTS`); di-reset saat pemain menyalakan jalur langsung.
     attempts: u32,
+    /// Semua percobaan di sesi ini (untuk ringkasan).
+    attempts_total: u32,
+    /// Pemain mengizinkan jalur langsung (Ctrl+Alt+Shift+P). Mati = tidak pernah memulai probing.
+    enabled: bool,
     probe_started: Duration,
     next_probe: Duration,
     ready_video: bool,
@@ -184,6 +207,8 @@ impl PathMachine {
         let mut machine = PathMachine {
             mode: Mode::Relay,
             attempts: 0,
+            attempts_total: 0,
+            enabled: true,
             probe_started: now,
             next_probe: now,
             ready_video: false,
@@ -213,6 +238,7 @@ impl PathMachine {
     fn begin_probing(&mut self, now: Duration) {
         self.mode = Mode::Probing;
         self.attempts += 1;
+        self.attempts_total += 1;
         self.probe_started = now;
         self.next_probe = now;
         self.ready_video = false;
@@ -255,13 +281,74 @@ impl PathMachine {
         self.video_ever = true;
     }
 
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Langsung -> relay: hitung perpindahan dan waktu langsung, jadwalkan percobaan berikut, maafkan paket hilang.
+    fn fall_back(&mut self, now: Duration, reason: &'static str) -> Action {
+        self.mode = Mode::Relay;
+        self.direct_total += now.saturating_sub(self.direct_since);
+        self.switches += 1;
+        self.retry_at = now + RETRY_EVERY;
+        self.burst_left = 0;
+        self.forgive_at = Some(now + LOSS_GRACE);
+        Action::SwitchedToRelay(reason)
+    }
+
+    /// Pemain mengizinkan (`on`) atau melarang jalur langsung. Larangan dari Direct = pindah ke relay (dihitung sebagai
+    /// perpindahan); dari Probing = batal ke relay; selama dilarang `tick` tidak pernah memulai probing. Izin = jumlah
+    /// percobaan di-reset lalu probing langsung dimulai.
+    pub fn set_enabled(&mut self, now: Duration, on: bool) -> Vec<Action> {
+        if on == self.enabled {
+            return Vec::new();
+        }
+        self.enabled = on;
+        if !on {
+            return match self.mode {
+                Mode::Direct => vec![self.fall_back(now, "dimatikan pemain")],
+                Mode::Probing => {
+                    self.mode = Mode::Relay;
+                    self.ready_video = false;
+                    self.ready_audio = false;
+                    vec![Action::SwitchedToRelay("dimatikan pemain")]
+                }
+                Mode::Relay => Vec::new(),
+            };
+        }
+        self.attempts = 0;
+        if self.mode == Mode::Relay {
+            self.begin_probing(now);
+        }
+        vec![Action::ProbingByPlayer]
+    }
+
+    /// Tekanan Ctrl+Alt+Shift+P: arahnya mengikuti jalur yang TAMPIL di panel, bukan bendera `enabled`. Langsung -> relay
+    /// (dimatikan); selain itu (relay, termasuk setelah mundur otomatis atau percobaan habis) -> coba langsung sekarang.
+    /// Sedang probing = sudah dalam perjalanan ke langsung, jadi tidak diapa-apakan.
+    pub fn toggle(&mut self, now: Duration) -> Vec<Action> {
+        match self.mode {
+            Mode::Direct => self.set_enabled(now, false),
+            Mode::Probing => {
+                self.enabled = true;
+                Vec::new()
+            }
+            Mode::Relay if !self.enabled => self.set_enabled(now, true),
+            Mode::Relay => {
+                self.attempts = 0;
+                self.begin_probing(now);
+                vec![Action::ProbingByPlayer]
+            }
+        }
+    }
+
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.announce_direct {
             self.announce_direct = false;
             actions.push(Action::SwitchedToDirect);
         }
-        if self.mode == Mode::Relay && self.attempts < MAX_ATTEMPTS && now >= self.retry_at {
+        if self.mode == Mode::Relay && self.enabled && self.attempts < MAX_ATTEMPTS && now >= self.retry_at {
             self.begin_probing(now);
         }
         match self.mode {
@@ -284,13 +371,7 @@ impl PathMachine {
                         // Host tidak pernah mengirim audio: jangan jadikan audio tanda hidup lagi di percobaan berikut.
                         self.audio_expected = false;
                     }
-                    self.mode = Mode::Relay;
-                    self.direct_total += now.saturating_sub(self.direct_since);
-                    self.switches += 1;
-                    self.retry_at = now + RETRY_EVERY;
-                    self.burst_left = 0;
-                    self.forgive_at = Some(now + LOSS_GRACE);
-                    actions.push(Action::SwitchedToRelay(if audio_dead { "audio dari jalur langsung berhenti" } else { "video dari jalur langsung berhenti" }));
+                    actions.push(self.fall_back(now, if audio_dead { "audio dari jalur langsung berhenti" } else { "video dari jalur langsung berhenti" }));
                 } else if self.burst_left > 0 && now >= self.next_burst {
                     self.burst_left -= 1;
                     self.next_burst = now + BURST_GAP;
@@ -307,7 +388,7 @@ impl PathMachine {
 
     pub fn stats(&self, now: Duration) -> PathStats {
         let running = if self.mode == Mode::Direct { now.saturating_sub(self.direct_since) } else { Duration::ZERO };
-        PathStats { direct_secs: (self.direct_total + running).as_secs_f64(), switches: self.switches, attempts: self.attempts, direct_now: self.mode == Mode::Direct }
+        PathStats { direct_secs: (self.direct_total + running).as_secs_f64(), switches: self.switches, attempts: self.attempts_total, direct_now: self.mode == Mode::Direct }
     }
 }
 
@@ -324,6 +405,9 @@ pub struct Runtime {
     machine: PathMachine,
     drop_after: Option<Duration>,
     first_direct: Option<Duration>,
+    /// Alamat relay host untuk video/audio (tujuan ping polos). PROBE bertanda juga dikirim ke sini supaya host tahu client
+    /// ingin jalur langsung lagi dan membuka lubang di router-nya, walau alamat langsung sudah lama tidak dikirimi apa pun.
+    relay: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl Runtime {
@@ -339,7 +423,27 @@ impl Runtime {
             machine: PathMachine::start(now),
             drop_after,
             first_direct: None,
+            relay: None,
         }
+    }
+
+    /// Alamat relay host (sama dengan `video_target`/`audio_target` sesi, sudah dipetakan untuk soket dual-stack).
+    pub fn set_relay(&mut self, video: SocketAddr, audio: SocketAddr) {
+        self.relay = Some((video, audio));
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.machine.enabled()
+    }
+
+    /// Pemain mengganti jalur (lihat `PathMachine::set_enabled`). Pemanggil menangani log dan ping polos ke relay.
+    pub fn set_enabled(&mut self, now: Duration, on: bool) -> Vec<Action> {
+        self.machine.set_enabled(now, on)
+    }
+
+    /// Tekanan pintasan ganti jalur (lihat `PathMachine::toggle`).
+    pub fn toggle(&mut self, now: Duration) -> Vec<Action> {
+        self.machine.toggle(now)
     }
 
     pub fn mode(&self) -> Mode {
@@ -363,6 +467,14 @@ impl Runtime {
         for action in &actions {
             match action {
                 Action::SendProbes => {
+                    // PROBE bertanda juga lewat relay yang masih hidup: host membalas ACK dan mengirim PROBE ke kandidat kita.
+                    // URUTAN PENTING: relay DULU (penghitung lebih kecil), langsung SESUDAHNYA (lebih besar). Jendela anti-ulang
+                    // host hanya menerima penghitung naik; bila PROBE relay yang lebih cepat tiba, PROBE langsung tetap lolos,
+                    // dan bila PROBE langsung yang lebih cepat, PROBE relay hanya jadi ulangan yang tidak berbahaya.
+                    if let Some((relay_video, relay_audio)) = self.relay {
+                        let _ = video.send_to(&self.video_tx.make(Kind::Probe), relay_video);
+                        let _ = audio.send_to(&self.audio_tx.make(Kind::Probe), relay_audio);
+                    }
                     let _ = video.send_to(&self.video_tx.make(Kind::Probe), self.host_addr(Socket::Video));
                     let _ = audio.send_to(&self.audio_tx.make(Kind::Probe), self.host_addr(Socket::Audio));
                 }
@@ -706,7 +818,7 @@ mod tests {
     #[test]
     fn own_address_is_off_by_default_and_test_address_overrides() {
         assert_eq!(own_address(&P2pOptions::default()), None);
-        let options = P2pOptions { enabled: true, address: Some(Ipv6Addr::LOCALHOST), drop_direct_after: None };
+        let options = P2pOptions { enabled: true, address: Some(Ipv6Addr::LOCALHOST), drop_direct_after: None, ..Default::default() };
         assert_eq!(own_address(&options), Some((Ipv6Addr::LOCALHOST, true)));
         // Tanpa timpa, hasil deteksi (bila ada) selalu global.
         if let Some((addr, test)) = own_address(&P2pOptions { enabled: true, ..Default::default() }) {
@@ -854,5 +966,190 @@ mod tests {
         // Sumber lain (relay) tidak dibuang.
         let relay: SocketAddr = "[::ffff:127.0.0.1]:47999".parse().unwrap();
         assert!(runtime.datagram(Socket::Audio, &client_audio, relay, &rtp, ms(2100)));
+    }
+
+    #[test]
+    fn disabling_from_direct_goes_to_relay_counts_a_switch_and_never_retries() {
+        let mut m = PathMachine::start(ms(0));
+        m.heard(ms(0), Socket::Video);
+        m.heard(ms(0), Socket::Audio);
+        m.tick(ms(0));
+        m.audio_media(ms(2000));
+        let actions = m.set_enabled(ms(2000), false);
+        assert_eq!(actions, vec![Action::SwitchedToRelay("dimatikan pemain")]);
+        assert_eq!(m.mode(), Mode::Relay);
+        let stats = m.stats(ms(2000));
+        assert_eq!((stats.switches, stats.direct_now), (2, false));
+        assert!((stats.direct_secs - 2.0).abs() < 1e-9, "waktu langsung dicatat");
+        // Maafkan paket hilang 200 ms kemudian, tetapi tidak ada probing walau jauh melewati RETRY_EVERY.
+        let mut t = 2000;
+        while t < 120_000 {
+            let actions = m.tick(ms(t));
+            assert!(!actions.contains(&Action::SendProbes) && m.mode() == Mode::Relay, "t={t}: tidak boleh mencoba lagi saat dimatikan");
+            t += 100;
+        }
+        assert_eq!(m.stats(ms(t)).attempts, 1);
+        // Mematikan lagi tidak berbuat apa-apa.
+        assert!(m.set_enabled(ms(t), false).is_empty());
+    }
+
+    #[test]
+    fn disabling_while_probing_goes_to_relay_without_a_switch() {
+        let mut m = PathMachine::start(ms(0));
+        m.heard(ms(10), Socket::Video);
+        let actions = m.set_enabled(ms(100), false);
+        assert_eq!(actions, vec![Action::SwitchedToRelay("dimatikan pemain")]);
+        assert_eq!(m.mode(), Mode::Relay);
+        assert_eq!(m.stats(ms(100)).switches, 0);
+        // ACK yang datang terlambat tidak menghidupkan jalur langsung.
+        m.heard(ms(120), Socket::Video);
+        m.heard(ms(120), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Relay);
+        assert!(!m.tick(ms(200)).contains(&Action::SendProbes));
+    }
+
+    #[test]
+    fn enabling_resets_attempts_and_starts_probing_at_once() {
+        let mut m = PathMachine::start(ms(0));
+        // Habiskan semua percobaan tanpa jawaban.
+        let mut t = 0;
+        while t < 200_000 {
+            m.tick(ms(t));
+            t += 100;
+        }
+        assert_eq!((m.attempts, m.mode()), (MAX_ATTEMPTS, Mode::Relay));
+        assert!(m.set_enabled(ms(t), false).is_empty(), "sudah relay: tidak ada aksi");
+        let actions = m.set_enabled(ms(t), true);
+        assert_eq!(actions, vec![Action::ProbingByPlayer]);
+        assert_eq!((m.mode(), m.attempts), (Mode::Probing, 1), "batas percobaan di-reset");
+        assert_eq!(m.stats(ms(t)).attempts, MAX_ATTEMPTS + 1, "ringkasan tetap menghitung semua percobaan");
+        assert!(m.tick(ms(t)).contains(&Action::SendProbes), "probe pertama langsung");
+        m.heard(ms(t + 50), Socket::Video);
+        m.heard(ms(t + 50), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Direct);
+        // Menyalakan saat sudah nyala tidak berbuat apa-apa.
+        assert!(m.set_enabled(ms(t + 60), true).is_empty());
+    }
+
+    #[test]
+    fn toggle_flag_is_taken_once_per_request() {
+        assert!(!take_toggle());
+        request_toggle();
+        request_toggle();
+        assert!(take_toggle());
+        assert!(!take_toggle());
+    }
+
+    #[test]
+    fn probes_also_go_to_the_relay_but_an_ack_from_the_relay_never_marks_ready() {
+        let Some((client_video, host_video)) = pair() else { return };
+        let Some((client_audio, host_audio)) = pair() else { return };
+        let Some((relay_video, _)) = pair() else { return };
+        let Some((relay_audio, _)) = pair() else { return };
+        let rikey = [11u8; 16];
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let mut runtime = Runtime::new(&rikey, host, None, ms(0));
+        runtime.set_relay(relay_video.local_addr().unwrap(), relay_audio.local_addr().unwrap());
+        let key = P2pKey::derive(&rikey);
+        let mut vtx = Sender::new(key.clone(), Direction::HostToClient, Socket::Video);
+        let mut atx = Sender::new(key.clone(), Direction::HostToClient, Socket::Audio);
+
+        // Tick pertama: PROBE bertanda tiba di alamat langsung DAN di alamat relay.
+        runtime.tick(ms(0), &client_video, &client_audio);
+        let mut buf = [0u8; 2048];
+        for (socket, direction_socket) in [(&host_video, Socket::Video), (&relay_video, Socket::Video), (&host_audio, Socket::Audio), (&relay_audio, Socket::Audio)] {
+            let (n, _) = socket.recv_from(&mut buf).expect("PROBE harus tiba");
+            let probe = wire::open(&key, Direction::ClientToHost, direction_socket, &buf[..n]).expect("PROBE bertanda sah");
+            assert_eq!(probe.kind, Kind::Probe);
+        }
+
+        // ACK sah dari alamat RELAY (kunci benar) tidak menandai siap, di kedua soket.
+        let relay_v = relay_video.local_addr().unwrap();
+        let relay_a = relay_audio.local_addr().unwrap();
+        assert!(!runtime.datagram(Socket::Video, &client_video, relay_v, &vtx.make(Kind::Ack), ms(5)));
+        assert!(!runtime.datagram(Socket::Audio, &client_audio, relay_a, &atx.make(Kind::Ack), ms(5)));
+        runtime.tick(ms(6), &client_video, &client_audio);
+        assert_eq!(runtime.mode(), Mode::Probing, "ACK dari relay bukan bukti jalur langsung");
+        // ACK dari alamat langsung tetap bekerja.
+        runtime.datagram(Socket::Video, &client_video, host_video.local_addr().unwrap(), &vtx.make(Kind::Ack), ms(7));
+        runtime.datagram(Socket::Audio, &client_audio, host_audio.local_addr().unwrap(), &atx.make(Kind::Ack), ms(7));
+        runtime.tick(ms(8), &client_video, &client_audio);
+        assert_eq!(runtime.mode(), Mode::Direct);
+    }
+
+    #[test]
+    fn runtime_disable_stops_probes_and_enable_probes_again() {
+        let Some((client_video, host_video)) = pair() else { return };
+        let Some((client_audio, host_audio)) = pair() else { return };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let mut runtime = Runtime::new(&[1u8; 16], host, None, ms(0));
+        assert!(runtime.enabled());
+        assert!(!runtime.set_enabled(ms(10), false).is_empty());
+        assert!(!runtime.enabled() && runtime.mode() == Mode::Relay);
+        assert!(!runtime.tick(ms(20_000), &client_video, &client_audio).contains(&Action::SendProbes));
+        runtime.set_enabled(ms(20_000), true);
+        assert!(runtime.tick(ms(20_000), &client_video, &client_audio).contains(&Action::SendProbes));
+        host_video.set_read_timeout(Some(ms(200))).unwrap();
+        let mut buf = [0u8; 64];
+        assert!(host_video.recv_from(&mut buf).is_ok(), "PROBE ke alamat langsung host");
+    }
+
+    #[test]
+    fn direct_probe_survives_the_relay_probe_arriving_first() {
+        let Some((client_video, host_video)) = pair() else { return };
+        let Some((client_audio, host_audio)) = pair() else { return };
+        let Some((relay_video, _)) = pair() else { return };
+        let Some((relay_audio, _)) = pair() else { return };
+        let rikey = [13u8; 16];
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let mut runtime = Runtime::new(&rikey, host, None, ms(0));
+        runtime.set_relay(relay_video.local_addr().unwrap(), relay_audio.local_addr().unwrap());
+        runtime.tick(ms(0), &client_video, &client_audio);
+        let key = P2pKey::derive(&rikey);
+        let mut buf = [0u8; 2048];
+        for (direct, relay, socket) in [(&host_video, &relay_video, Socket::Video), (&host_audio, &relay_audio, Socket::Audio)] {
+            let (n, _) = relay.recv_from(&mut buf).expect("PROBE relay");
+            let via_relay = buf[..n].to_vec();
+            let (n, _) = direct.recv_from(&mut buf).expect("PROBE langsung");
+            let via_direct = buf[..n].to_vec();
+            // Sisi host tiruan: PROBE relay tiba LEBIH DULU daripada PROBE langsung.
+            let mut rx = Receiver::new(key.clone(), Direction::ClientToHost, socket);
+            assert!(matches!(rx.classify(&via_relay), Class::P2p(_)));
+            assert!(matches!(rx.classify(&via_direct), Class::P2p(_)), "PROBE langsung harus tetap lolos walau relay lebih cepat");
+        }
+    }
+
+    #[test]
+    fn toggle_follows_the_shown_path_not_the_enabled_flag() {
+        // Langsung -> dimatikan -> dinyalakan lagi.
+        let mut m = PathMachine::start(ms(0));
+        m.heard(ms(10), Socket::Video);
+        m.heard(ms(10), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Direct);
+        assert_eq!(m.toggle(ms(100)), vec![Action::SwitchedToRelay("dimatikan pemain")]);
+        assert!(!m.enabled());
+        assert_eq!(m.toggle(ms(200)), vec![Action::ProbingByPlayer]);
+        assert_eq!(m.mode(), Mode::Probing);
+        // Sedang probing: tekan P tidak membatalkan.
+        assert!(m.toggle(ms(250)).is_empty());
+        assert!(m.enabled() && m.mode() == Mode::Probing);
+        // Percobaan habis (enabled tetap true, tampil "Relay"): satu tekanan langsung mencoba lagi.
+        let mut t = 300;
+        while t < 200_000 {
+            m.tick(ms(t));
+            t += 100;
+        }
+        assert_eq!((m.attempts, m.mode(), m.enabled()), (MAX_ATTEMPTS, Mode::Relay, true));
+        assert_eq!(m.toggle(ms(t)), vec![Action::ProbingByPlayer]);
+        assert_eq!((m.mode(), m.attempts), (Mode::Probing, 1));
+        assert!(m.tick(ms(t)).contains(&Action::SendProbes));
+        // Mundur otomatis (enabled true) lalu P: coba langsung tanpa menunggu jadwal ulang.
+        m.heard(ms(t + 10), Socket::Video);
+        m.heard(ms(t + 10), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Direct);
+        m.tick(ms(t + 20_000)); // audio/video mati -> relay otomatis
+        assert_eq!((m.mode(), m.enabled()), (Mode::Relay, true));
+        assert_eq!(m.toggle(ms(t + 20_001)), vec![Action::ProbingByPlayer]);
+        assert_eq!(m.mode(), Mode::Probing);
     }
 }

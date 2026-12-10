@@ -312,6 +312,7 @@ fn run(mut renderer: Renderer, rx: Receiver<Message>, wake: &Wake, closed: &Atom
                 Shortcut::Minimize => renderer.minimize(),
                 Shortcut::ToggleStats => show_stats = !show_stats,
                 Shortcut::ToggleMic => notice = Some((crate::mic::toggle_notice(), Instant::now())),
+                Shortcut::TogglePath => crate::p2p::request_toggle(),
                 _ => {}
             }
         }
@@ -373,7 +374,7 @@ fn run(mut renderer: Renderer, rx: Receiver<Message>, wake: &Wake, closed: &Atom
         if let Some((picture, received)) = latest {
             watch.stage(6);
             let render_started = Instant::now();
-            let stats = show_stats.then(|| format!("{network}\n{local_line}\nCtrl+Alt+Shift+S: tutup statistik"));
+            let stats = show_stats.then(|| format!("{}\n{local_line}\nCtrl+Alt+Shift+S: tutup statistik", crate::session::with_path_hint(&network)));
             if let Err(error) = renderer.present(&picture, stats.as_deref(), notice.as_ref().filter(|(_, since)| since.elapsed() < Duration::from_secs(3)).map(|(text, _)| text.as_str()).or(warning.as_deref())) {
                 // Galat sesaat (mis. ukuran berubah saat Alt+Tab dari layar penuh) dulu langsung menutup stream. Sekarang
                 // dicatat dan dicoba lagi di frame berikutnya; baru menyerah bila gagal terus ±1 detik.

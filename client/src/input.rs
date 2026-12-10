@@ -49,6 +49,8 @@ pub enum Shortcut {
     ToggleStats,
     /// Bisukan/nyalakan mikrofon (ekstensi CGI; tidak ada di Moonlight).
     ToggleMic,
+    /// Ganti jalur video/audio langsung <-> relay di tengah sesi (ekstensi CGI; hanya bermakna dengan `--p2p`).
+    TogglePath,
 }
 
 const VK_SHIFT: u16 = 0x10;
@@ -133,6 +135,7 @@ impl Keys {
             0x4B => Shortcut::ToggleSystemKeys, // K
             0x53 => Shortcut::ToggleStats,      // S
             0x42 => Shortcut::ToggleMic,        // B (bisu/bicara)
+            0x50 => Shortcut::TogglePath,       // P (ganti jalur: langsung/relay)
             _ => return None,
         })
     }
@@ -603,7 +606,7 @@ pub mod win {
                 }
             }
             Shortcut::Minimize => set_captured(s, false),
-            Shortcut::Quit | Shortcut::ToggleFullscreen | Shortcut::ToggleStats | Shortcut::ToggleMic => {}
+            Shortcut::Quit | Shortcut::ToggleFullscreen | Shortcut::ToggleStats | Shortcut::ToggleMic | Shortcut::TogglePath => {}
         }
         s.actions.push(shortcut);
     }
@@ -740,6 +743,7 @@ mod tests {
         assert_eq!(keys.shortcut(0x51), Some(Shortcut::Quit));
         assert_eq!(keys.shortcut(0x5A), Some(Shortcut::ToggleCapture));
         assert_eq!(keys.shortcut(0x42), Some(Shortcut::ToggleMic));
+        assert_eq!(keys.shortcut(0x50), Some(Shortcut::TogglePath));
         assert_eq!(keys.shortcut(0x41), None);
         let released = keys.release_all();
         assert_eq!(released.len(), 3);

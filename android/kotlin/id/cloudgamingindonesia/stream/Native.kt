@@ -29,6 +29,8 @@ object Native {
     @JvmStatic external fun ended(handle: Long): Boolean
     @JvmStatic external fun error(handle: Long): String
     @JvmStatic external fun status(handle: Long): String
+    /** Ganti jalur video/audio Punched <-> Relay di sesi yang sedang berjalan (tidak berbuat apa-apa bila P2P tidak dipakai). */
+    @JvmStatic external fun togglePath()
 
     /** Baris ringkas untuk pil statistik: "60 FPS · 24 ms · 6 Mbps". Kosong sebelum gambar mengalir. */
     @JvmStatic external fun brief(handle: Long): String

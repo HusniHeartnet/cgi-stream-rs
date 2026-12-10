@@ -83,7 +83,7 @@ fn p2p_client_and_p2p_host_go_direct_and_media_keeps_flowing() {
     let _turn = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rig) = rig(true) else { return };
     pair(&rig);
-    let report = run(&rig, P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None }, 5);
+    let report = run(&rig, P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None, ..Default::default() }, 5);
     let udp = report.udp.expect("p2p disepakati: ringkasan jalur ada");
     assert!(udp.direct_secs > 1.0 && udp.direct_at_end, "{udp:?}");
     assert!(udp.switches >= 1, "{udp:?}");
@@ -110,7 +110,7 @@ fn p2p_client_against_a_host_without_p2p_stays_on_the_relay() {
     let _turn = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rig) = rig(false) else { return };
     pair(&rig);
-    let report = run(&rig, P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None }, 3);
+    let report = run(&rig, P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None, ..Default::default() }, 3);
     assert!(report.udp.is_none(), "host tidak menawarkan: tidak ada jalur langsung");
     assert!(report.video_packets > 10 && report.audio_packets > 10, "{report:?}");
 }

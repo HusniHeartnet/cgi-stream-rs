@@ -120,6 +120,11 @@ pub(crate) fn listen_for_pings(host: Arc<Host>, socket: UdpSocket, which: P2pSoc
                     crate::p2p::Handled::Reply(ack) => {
                         let _ = socket.send_to(&ack, from);
                     }
+                    crate::p2p::Handled::ReplyAndProbe { ack, launch_id } => {
+                        let _ = socket.send_to(&ack, from);
+                        host.log(|| format!("p2p: PROBE sah di {name}, semburan PROBE ke kandidat client dimulai lagi"));
+                        crate::p2p::spawn_probes(host.clone(), launch_id);
+                    }
                     crate::p2p::Handled::PathChanged { direct } => host.log(|| format!("p2p: tujuan {name} pindah ke jalur {}", if direct { "langsung" } else { "relay" })),
                 }
             }

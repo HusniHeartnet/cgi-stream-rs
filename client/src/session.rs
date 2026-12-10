@@ -185,6 +185,20 @@ pub struct StatusSample {
     pub rtt: (u32, u32),
 }
 
+/// Pintasan ganti jalur (Ctrl+Alt+Shift+P) ditulis di SAMPING baris jalur pada panel statistik desktop. Hanya bila baris
+/// terakhir tepat "Punched" atau "Relay" (tanpa p2p tidak ada baris itu, teks tidak berubah). Android tidak memakainya.
+pub fn with_path_hint(text: &str) -> String {
+    for word in ["Punched", "Relay"] {
+        if text == word {
+            return format!("{word}   [Ctrl+Alt+Shift+P: ganti]");
+        }
+        if let Some(head) = text.strip_suffix(&format!("\n{word}")) {
+            return format!("{head}\n{word}   [Ctrl+Alt+Shift+P: ganti]");
+        }
+    }
+    text.to_string()
+}
+
 /// Statistik per detik dan peringatan koneksi lambat (seperti overlay dan "Slow connection to PC" Moonlight).
 #[derive(Default)]
 pub struct StatusWindow {
@@ -431,7 +445,10 @@ pub fn run_with(
     let mut direct = match (dual, negotiated.p2p) {
         (true, Some(host)) => {
             progress("Jalur UDP: relay (mencoba jalur langsung IPv6)".into());
-            Some(p2p::Runtime::new(&launched.key, host, options.p2p.drop_direct_after, Duration::ZERO))
+            let mut runtime = p2p::Runtime::new(&launched.key, host, options.p2p.drop_direct_after, Duration::ZERO);
+            // PROBE bertanda juga ke relay (lihat `Runtime::set_relay`), supaya jalur langsung bisa kembali setelah pemain mengganti jalur.
+            runtime.set_relay(video_target, audio_target);
+            Some(runtime)
         }
         (true, None) => {
             progress(format!("Jalur UDP: relay ({})", if negotiated.offer.p2p.is_some() { "alamat host tidak layak untuk jalur langsung" } else { "host tidak menawarkan jalur langsung" }));
@@ -490,6 +507,8 @@ pub fn run_with(
     let (mut rtt_sum, mut rtt_var_sum, mut rtt_samples) = (0u64, 0u64, 0u64);
     let mut next_rtt = start + Duration::from_secs(1);
     let mut status = StatusWindow::default();
+    let mut test_toggles = options.p2p.test_toggle_at.clone();
+    test_toggles.sort();
     let mut mic_sequence = 0u16;
     if mic_source.is_some() {
         report.mic_refused = !negotiated.offer.mic;
@@ -562,8 +581,19 @@ pub fn run_with(
         // Ping ke port video dan audio: dari situ host tahu ke mana aliran dikirim (juga menembus NAT).
         // Jalur langsung: PROBE, ping bertanda, dan pindah/mundur (aksi murni dari `p2p::PathMachine`).
         let since = now.duration_since(start);
+        // Pintasan ganti jalur (atau uji `--test-p2p-toggle`); permintaan selalu diambil supaya tidak menumpuk tanpa p2p.
+        let mut toggled = p2p::take_toggle();
+        while test_toggles.first().is_some_and(|at| since >= *at) {
+            test_toggles.remove(0);
+            toggled = true;
+        }
+        let mut path_actions = Vec::new();
         if let Some(runtime) = direct.as_mut() {
-            for action in runtime.tick(since, &video, &audio) {
+            if toggled {
+                path_actions = runtime.toggle(since);
+            }
+            path_actions.extend(runtime.tick(since, &video, &audio));
+            for action in path_actions {
                 match action {
                     PathAction::SwitchedToDirect => {
                         progress("Jalur UDP: langsung".into());
@@ -577,6 +607,7 @@ pub fn run_with(
                         next_audio_ping = now + UDP_PING_INTERVAL / 2;
                     }
                     PathAction::ProbeFailed => progress("Jalur UDP: relay (jalur langsung tidak menjawab)".into()),
+                    PathAction::ProbingByPlayer => progress("Jalur UDP: mencoba langsung (dinyalakan pemain)".into()),
                     PathAction::ForgiveLoss => loss.forgive(),
                     PathAction::SendProbes | PathAction::SendDirectPing => {}
                 }
@@ -742,6 +773,14 @@ mod tests {
         assert!(!text_for(UdpPath::Off).contains("Punched") && !text_for(UdpPath::Off).contains("Relay"), "tanpa p2p overlay tidak berubah");
         assert!(text_for(UdpPath::Direct).ends_with("\nPunched"), "{}", text_for(UdpPath::Direct));
         assert!(text_for(UdpPath::Relay).ends_with("\nRelay"));
+        assert_eq!(with_path_hint("a\nb\nPunched"), "a\nb\nPunched   [Ctrl+Alt+Shift+P: ganti]");
+        assert_eq!(with_path_hint("a\nRelay"), "a\nRelay   [Ctrl+Alt+Shift+P: ganti]");
+        assert_eq!(with_path_hint("Relay"), "Relay   [Ctrl+Alt+Shift+P: ganti]");
+        assert_eq!(with_path_hint(&text_for(UdpPath::Direct)).lines().last(), Some("Punched   [Ctrl+Alt+Shift+P: ganti]"));
+        let off = text_for(UdpPath::Off);
+        assert_eq!(with_path_hint(&off), off, "tanpa p2p teks tidak berubah");
+        assert_eq!(with_path_hint("Latensi host: 1 ms"), "Latensi host: 1 ms");
+        assert_eq!(with_path_hint("Punched di tengah\nlain"), "Punched di tengah\nlain");
     }
 
     #[test]

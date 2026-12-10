@@ -11,9 +11,10 @@
 //! client sendiri (relay yang sendiri IPv6).
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cgi_stream_proto::p2p::{is_global_ipv6, is_mapped_v4, normalize_addr, Candidate, Class, Direction, Kind, P2pKey, Receiver, Sender, Socket, PROBE_LEN};
 
@@ -24,6 +25,8 @@ use crate::session::StreamSession;
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 /// Lama PROBE dikirim setelah ANNOUNCE.
 pub const PROBE_DURATION: Duration = Duration::from_secs(5);
+/// Jarak minimal antar semburan ulang yang dipicu PROBE client (per sesi).
+pub const REBURST_MIN_INTERVAL: Duration = Duration::from_secs(3);
 /// Tujuan untuk deteksi alamat sendiri: UDP `connect` tidak mengirim paket, hanya memilih alamat sumber.
 const DETECT_TARGET: &str = "[2001:4860:4860::8888]:80";
 
@@ -35,12 +38,18 @@ pub struct P2pSession {
     pub audio_rx: Receiver,
     pub video_tx: Sender,
     pub audio_tx: Sender,
+    /// Kapan semburan PROBE terakhir dimulai atau diminta ulang (semburan awal ANNOUNCE dihitung sejak sesi dibuat).
+    last_burst: Instant,
+    /// Ada thread semburan yang masih berjalan (mencegah semburan menumpuk).
+    burst_running: Arc<AtomicBool>,
 }
 
 impl P2pSession {
     pub fn new(rikey: &[u8; 16], client: Candidate) -> P2pSession {
         let key = P2pKey::derive(rikey);
         P2pSession {
+            last_burst: Instant::now(),
+            burst_running: Arc::new(AtomicBool::new(false)),
             client,
             video_rx: Receiver::new(key.clone(), Direction::ClientToHost, Socket::Video),
             audio_rx: Receiver::new(key.clone(), Direction::ClientToHost, Socket::Audio),
@@ -97,6 +106,9 @@ pub(crate) enum Handled {
     Nothing,
     /// Kirim paket ini kembali ke alamat pengirim (ACK untuk PROBE).
     Reply([u8; PROBE_LEN]),
+    /// Seperti `Reply`, dan pemanggil WAJIB memanggil `spawn_probes(host, launch_id)`: PROBE sah dari sumber mana pun
+    /// (mis. relay) menandakan client baru menyalakan jalur langsung lagi, jadi lubang di router host dibuka ulang.
+    ReplyAndProbe { ack: [u8; PROBE_LEN], launch_id: u32 },
     /// Tujuan berpindah antara relay dan langsung (`direct` = tujuan baru).
     PathChanged { direct: bool },
 }
@@ -113,6 +125,12 @@ fn destination(session: &mut StreamSession, which: Socket) -> &mut Option<Socket
 /// 2. sesi p2p: ping polos dari alamat IPv6 asli diabaikan;
 /// 3. selain itu: ping polos yang sah mengatur tujuan (alamat dinormalkan, IPv4-mapped menjadi IPv4).
 pub(crate) fn on_datagram(session: &mut StreamSession, which: Socket, datagram: &[u8], from: SocketAddr) -> Handled {
+    on_datagram_at(session, which, datagram, from, Instant::now())
+}
+
+/// `on_datagram` dengan waktu yang bisa disuntik (tes pembatas semburan ulang).
+pub(crate) fn on_datagram_at(session: &mut StreamSession, which: Socket, datagram: &[u8], from: SocketAddr, now: Instant) -> Handled {
+    let launch_id = session.launch_id;
     let normalized = normalize_addr(from);
     let before = *destination(session, which);
     let moved = |session: &mut StreamSession| {
@@ -132,7 +150,17 @@ pub(crate) fn on_datagram(session: &mut StreamSession, which: Socket, datagram: 
         match receiver.classify(datagram) {
             Class::P2p(packet) => {
                 return match packet.kind {
-                    Kind::Probe => Handled::Reply(sender.make(Kind::Ack)),
+                    Kind::Probe => {
+                        let ack = sender.make(Kind::Ack);
+                        // PROBE sah (lolos classify + anti-ulang) dari sumber mana pun: buka lagi lubang di router host ke kandidat
+                        // client dari ANNOUNCE (bukan alamat pengirim). Tujuan video/audio TIDAK berubah; hanya PING bertanda yang boleh.
+                        if now.saturating_duration_since(p2p.last_burst) >= REBURST_MIN_INTERVAL && !p2p.burst_running.load(Ordering::SeqCst) {
+                            p2p.last_burst = now;
+                            Handled::ReplyAndProbe { ack, launch_id }
+                        } else {
+                            Handled::Reply(ack)
+                        }
+                    }
                     Kind::Ack => Handled::Nothing,
                     Kind::Ping => moved(session),
                 };
@@ -158,8 +186,26 @@ pub(crate) fn on_datagram(session: &mut StreamSession, which: Socket, datagram: 
 }
 
 /// Kirim PROBE ke client dari soket video dan audio: tiap 200 ms selama 5 detik, berhenti bila sesi berganti/berakhir.
+/// Hanya satu semburan berjalan per sesi: bila sudah ada, panggilan ini tidak melakukan apa-apa.
 pub(crate) fn spawn_probes(host: Arc<Host>, launch_id: u32) {
+    let running = {
+        let stream = host.stream.lock().unwrap();
+        match stream.as_ref().filter(|s| s.launch_id == launch_id).and_then(|s| s.p2p.as_ref()) {
+            Some(session) => session.burst_running.clone(),
+            None => return,
+        }
+    };
+    if running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
     thread::spawn(move || {
+        struct Done(Arc<AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(running);
         let Some(p2p) = host.p2p.as_ref() else { return };
         let rounds = (PROBE_DURATION.as_millis() / PROBE_INTERVAL.as_millis()) as usize;
         for round in 0..rounds {
@@ -260,6 +306,67 @@ mod tests {
         let ack_from_client = client.make(Kind::Ack);
         assert_eq!(on_datagram(&mut s, Socket::Video, &ack_from_client, addr("[2001:db8::2]:5000")), Handled::Nothing);
         assert_eq!(s.video_client, None);
+    }
+
+    #[test]
+    fn valid_probe_from_a_non_candidate_source_triggers_one_burst_per_interval_and_never_moves_the_destination() {
+        let mut s = session(true);
+        let t0 = s.p2p.as_ref().unwrap().last_burst;
+        let relay = addr("[::ffff:198.51.100.7]:6000"); // relay IPv4 (bentuk mapped), bukan kandidat client
+        let mut client = client_sender(Socket::Video);
+
+        // Dalam 3 dtk dari semburan awal: hanya ACK.
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &client.make(Kind::Probe), relay, t0 + Duration::from_secs(1)), Handled::Reply(_)));
+        // Lewat 3 dtk: ACK + semburan ke kandidat ANNOUNCE (launch_id sesi).
+        let at = t0 + Duration::from_secs(4);
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &client.make(Kind::Probe), relay, at), Handled::ReplyAndProbe { launch_id: 1, .. }));
+        // PROBE sah berikutnya dalam 3 dtk tidak memicu lagi (soket audio juga memakai batas yang sama per sesi).
+        let mut audio = client_sender(Socket::Audio);
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &client.make(Kind::Probe), relay, at + Duration::from_millis(2900)), Handled::Reply(_)));
+        assert!(matches!(on_datagram_at(&mut s, Socket::Audio, &audio.make(Kind::Probe), relay, at + Duration::from_millis(2900)), Handled::Reply(_)));
+        // Setelah 3 dtk lagi, memicu lagi.
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &client.make(Kind::Probe), relay, at + Duration::from_secs(3)), Handled::ReplyAndProbe { .. }));
+        // Tujuan video/audio tidak pernah berubah oleh PROBE.
+        assert_eq!((s.video_client, s.audio_client), (None, None));
+    }
+
+    #[test]
+    fn probe_does_not_trigger_while_a_burst_is_still_running() {
+        let mut s = session(true);
+        let t0 = s.p2p.as_ref().unwrap().last_burst;
+        s.p2p.as_ref().unwrap().burst_running.store(true, Ordering::SeqCst);
+        let probe = client_sender(Socket::Video).make(Kind::Probe);
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &probe, addr("[::ffff:198.51.100.7]:6000"), t0 + Duration::from_secs(10)), Handled::Reply(_)));
+    }
+
+    #[test]
+    fn replayed_forged_and_wrong_direction_probes_never_trigger_a_burst() {
+        let mut s = session(true);
+        let t0 = s.p2p.as_ref().unwrap().last_burst;
+        let late = t0 + Duration::from_secs(10);
+        let relay = addr("[::ffff:198.51.100.7]:6000");
+        let mut client = client_sender(Socket::Video);
+        let probe = client.make(Kind::Probe);
+        // Ulangan: pertama memicu, salinannya (jauh sesudahnya) dibuang anti-ulang tanpa memicu.
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &probe, relay, late), Handled::ReplyAndProbe { .. }));
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &probe, relay, late + Duration::from_secs(10)), Handled::Nothing);
+        // Kunci salah, arah salah, dan soket salah.
+        let forged = cgi_stream_proto::p2p::seal(&P2pKey::derive(&[9; 16]), Direction::ClientToHost, Socket::Video, Kind::Probe, 50);
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &forged, relay, late + Duration::from_secs(20)), Handled::Nothing);
+        let wrong_dir = cgi_stream_proto::p2p::seal(&P2pKey::derive(&RIKEY), Direction::HostToClient, Socket::Video, Kind::Probe, 51);
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &wrong_dir, relay, late + Duration::from_secs(20)), Handled::Nothing);
+        let wrong_socket = client_sender(Socket::Audio).make(Kind::Probe);
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &wrong_socket, relay, late + Duration::from_secs(20)), Handled::Nothing);
+        // Ping polos dan ACK tidak memicu.
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &plain_ping(), relay, late + Duration::from_secs(20)), Handled::Nothing);
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &client.make(Kind::Ack), relay, late + Duration::from_secs(20)), Handled::Nothing);
+    }
+
+    #[test]
+    fn probes_without_p2p_never_trigger_anything() {
+        let mut s = session(false);
+        let probe = client_sender(Socket::Video).make(Kind::Probe);
+        assert_eq!(on_datagram_at(&mut s, Socket::Video, &probe, addr("[::ffff:198.51.100.7]:6000"), Instant::now() + Duration::from_secs(30)), Handled::Nothing);
     }
 
     #[test]

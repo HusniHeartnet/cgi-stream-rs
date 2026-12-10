@@ -280,6 +280,13 @@ pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_error<'l>(mut 
     to_java(&mut env, &text)
 }
 
+/// Ganti jalur video/audio Punched <-> Relay di tengah sesi (pemain menekan tombol di rincian statistik). Hanya mengangkat
+/// permintaan; loop sesi yang menjalankannya (client `p2p::take_toggle`). Tanpa P2P di sesi itu permintaan diabaikan.
+#[no_mangle]
+pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_togglePath<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    cgi_stream_client::p2p::request_toggle();
+}
+
 /// Teks lapisan statistik (jaringan + decode); sebelum gambar pertama berisi kalimat kemajuan.
 #[no_mangle]
 pub extern "system" fn Java_id_cloudgamingindonesia_stream_Native_status<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, handle: jlong) -> jstring {

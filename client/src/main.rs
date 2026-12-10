@@ -33,7 +33,8 @@ M mode mouse, D kecilkan, V tempel teks, K tangkap tombol sistem, S statistik (-
 --persist: jendela tetap sama saat koneksi putus (sambung ulang otomatis) dan saat ganti kualitas (baris stdin
 `quality --bitrate N --fps N --resolution WxH --video-codec C`), supaya Window Capture (TikTok LIVE, OBS) tidak hilang.
 --p2p: coba jalur langsung IPv6 untuk video dan audio bila host menawarkannya dan perangkat punya IPv6 global (kontrol tetap lewat
-relay; gagal = tetap relay). --p2p-address ADDR dan --test-p2p-drop-direct DETIK hanya untuk uji.";
+relay; gagal = tetap relay). --p2p-address ADDR, --test-p2p-drop-direct DETIK, dan --test-p2p-toggle S1,S2,... (menekan
+Ctrl+Alt+Shift+P otomatis pada detik-detik itu sejak stream mulai) hanya untuk uji. Ctrl+Alt+Shift+P mengganti jalur langsung <-> relay.";
 
 /// Opsi Moonlight yang berdiri sendiri (tanpa nilai).
 const FLAGS: [&str; 21] = [
@@ -620,7 +621,15 @@ fn p2p_options(args: &Args) -> Result<cgi_stream_client::p2p::P2pOptions, String
         None => None,
         Some(text) => Some(Duration::from_secs_f64(text.parse::<f64>().ok().filter(|v| *v >= 0.0 && v.is_finite()).ok_or(format!("--test-p2p-drop-direct butuh angka detik, bukan \"{text}\""))?)),
     };
-    Ok(cgi_stream_client::p2p::P2pOptions { enabled: args.has("--p2p"), address, drop_direct_after })
+    let test_toggle_at = match args.get("--test-p2p-toggle") {
+        None => Vec::new(),
+        Some(text) => text
+            .split(',')
+            .map(|part| part.trim().parse::<f64>().ok().filter(|v| *v >= 0.0 && v.is_finite()).map(Duration::from_secs_f64))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(format!("--test-p2p-toggle butuh daftar detik dipisah koma, bukan \"{text}\""))?,
+    };
+    Ok(cgi_stream_client::p2p::P2pOptions { enabled: args.has("--p2p"), address, drop_direct_after, test_toggle_at })
 }
 
 /// Jendela, suara, dan sesi untuk `persist::run_series` (Windows D3D11 dan SDL).
@@ -731,6 +740,9 @@ mod tests {
         assert_eq!(options.p2p.drop_direct_after, Some(Duration::from_millis(2500)));
         assert!(p2p_options(&args(&["--p2p-address", "203.0.113.1"])).is_err());
         assert!(p2p_options(&args(&["--test-p2p-drop-direct", "x"])).is_err());
+        let toggles = p2p_options(&args(&["--p2p", "--test-p2p-toggle", "3, 6.5"])).unwrap();
+        assert_eq!(toggles.test_toggle_at, vec![Duration::from_secs(3), Duration::from_millis(6500)]);
+        assert!(p2p_options(&args(&["--test-p2p-toggle", "3,x"])).is_err());
     }
 
     #[test]

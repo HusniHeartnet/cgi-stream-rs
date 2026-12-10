@@ -870,6 +870,42 @@ fn format_v6(socket: &UdpSocket) -> String {
 }
 
 #[test]
+fn probe_arriving_through_the_relay_restarts_the_probe_burst_to_the_announced_candidate_only() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some((client_video, client_audio)) = loopback_v6() else { return };
+    let candidate = Candidate::parse(&format!("v={};a={}", format_v6(&client_video), format_v6(&client_audio))).unwrap();
+    rtsp_announce_with(&rig, &format!("{}\r\n", candidate.to_sdp_line()));
+    // Biarkan semburan awal (5 dtk) selesai dan jendela 3 dtk lewat, lalu kuras soket client.
+    std::thread::sleep(Duration::from_millis(5600));
+    let mut buffer = [0u8; 64];
+    for socket in [&client_video, &client_audio] {
+        socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        while socket.recv_from(&mut buffer).is_ok() {}
+    }
+    for socket in [&client_video, &client_audio] {
+        socket.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    }
+
+    // PROBE bertanda sah tiba lewat relay (IPv4, bukan alamat kandidat).
+    let key = P2pKey::derive(&KEY);
+    let mut video_tx = Sender::new(key.clone(), Direction::ClientToHost, Socket::Video);
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.send_to(&video_tx.make(Kind::Probe), ("127.0.0.1", rig.host.ports.video)).unwrap();
+
+    // Host membalas ACK ke relay dan menyemburkan PROBE ke kandidat client (video dan audio).
+    let mut video_rx = Receiver::new(key.clone(), Direction::HostToClient, Socket::Video);
+    let mut audio_rx = Receiver::new(key.clone(), Direction::HostToClient, Socket::Audio);
+    assert!(matches!(recv_class(&client_video, &mut video_rx), Some(Class::P2p(p)) if p.kind == Kind::Probe), "semburan baru ke kandidat video");
+    assert!(matches!(recv_class(&client_audio, &mut audio_rx), Some(Class::P2p(p)) if p.kind == Kind::Probe), "semburan baru ke kandidat audio");
+    relay.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    let mut relay_rx = Receiver::new(key, Direction::HostToClient, Socket::Video);
+    assert!(matches!(recv_class(&relay, &mut relay_rx), Some(Class::P2p(p)) if p.kind == Kind::Ack), "ACK kembali ke pengirim");
+    // PROBE tidak memindahkan tujuan.
+    let snapshot = rig.host.stream_snapshot().unwrap();
+    assert_eq!((snapshot.video_client, snapshot.audio_client), (None, None));
+}
+
+#[test]
 fn p2p_probes_stop_when_the_session_is_replaced() {
     let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
     let Some((client_video, client_audio)) = loopback_v6() else { return };

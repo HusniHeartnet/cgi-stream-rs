@@ -80,7 +80,7 @@ fn run(rig: &Rig, p2p: P2pOptions, seconds: u64) -> (StreamReport, Vec<String>) 
 }
 
 fn p2p_on() -> P2pOptions {
-    P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None }
+    P2pOptions { enabled: true, address: Some("::1".parse().unwrap()), drop_direct_after: None, ..Default::default() }
 }
 
 fn path_lines(lines: &[String]) -> Vec<&str> {
@@ -149,4 +149,53 @@ fn plain_client_against_a_p2p_host_behaves_as_before() {
     assert!(path_lines(&lines).is_empty(), "client tanpa --p2p tidak melaporkan jalur: {lines:?}");
     assert!(report.video_packets > 10 && report.audio_packets > 10, "{report:?}");
     assert_eq!(report.video_lost.unwrap_or(0), 0, "{report:?}");
+}
+
+fn toggles(seconds: &[u64]) -> P2pOptions {
+    P2pOptions { test_toggle_at: seconds.iter().map(|s| Duration::from_secs(*s)).collect(), ..p2p_on() }
+}
+
+#[test]
+fn player_toggle_goes_to_relay_and_back_to_direct_without_cutting_the_stream() {
+    let _turn = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rig) = rig(true) else { return };
+    pair(&rig);
+    // Mati di detik 4 (pemain menekan Ctrl+Alt+Shift+P), nyala lagi di detik 9: PROBE lewat relay membuka lubang di router host.
+    let (report, lines) = run(&rig, toggles(&[4, 9]), 17);
+    let paths = path_lines(&lines);
+    let direct = |l: &&str| l.ends_with("langsung") && !l.contains("mencoba");
+    let first = paths.iter().position(direct).unwrap_or_else(|| panic!("tidak pernah langsung: {paths:?}"));
+    let off = paths.iter().position(|l| l.contains("dimatikan pemain")).unwrap_or_else(|| panic!("tidak dimatikan: {paths:?}"));
+    let asked = paths.iter().position(|l| l.contains("dinyalakan pemain")).unwrap_or_else(|| panic!("tidak dinyalakan: {paths:?}"));
+    let back = paths.iter().rposition(direct).unwrap();
+    assert!(first < off && off < asked && asked < back, "urutan jalur salah: {paths:?}");
+    let udp = report.udp.expect("ringkasan jalur ada");
+    assert!(udp.direct_at_end && udp.switches >= 3, "{udp:?}");
+    // Kontrol tidak putus, tidak sambung ulang, media mengalir, paket p2p tidak bocor ke statistik.
+    assert!(!report.disconnected && report.termination.is_none() && !report.resumed, "{report:?}");
+    assert!(report.video_packets > 200 && report.audio_packets > 200, "{report:?}");
+    assert_eq!(report.video_lost.unwrap_or(0), 0, "{report:?}");
+    assert_eq!(report.audio.invalid, 0, "{report:?}");
+    assert_eq!(report.audio.lost, 0, "{report:?}");
+    drop(rig.host);
+}
+
+#[test]
+fn after_the_player_turns_direct_off_no_automatic_direct_attempt_happens() {
+    let _turn = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rig) = rig(true) else { return };
+    pair(&rig);
+    // Mati di detik 4 dan dibiarkan 12 dtk (lebih panjang dari RETRY_EVERY): tidak boleh ada percobaan langsung lagi.
+    let (report, lines) = run(&rig, toggles(&[4]), 16);
+    let paths = path_lines(&lines);
+    let off = paths.iter().position(|l| l.contains("dimatikan pemain")).unwrap_or_else(|| panic!("tidak dimatikan: {paths:?}"));
+    assert!(paths[..off].iter().any(|l| l.ends_with("langsung")), "harus langsung dulu: {paths:?}");
+    assert!(paths[off + 1..].is_empty(), "tidak boleh ada pergantian jalur setelah dimatikan: {paths:?}");
+    let udp = report.udp.expect("ringkasan jalur ada");
+    assert!(!udp.direct_at_end, "{udp:?}");
+    assert!(!report.disconnected && report.termination.is_none() && !report.resumed, "{report:?}");
+    assert!(report.video_packets > 200 && report.audio_packets > 200, "{report:?}");
+    assert_eq!(report.video_lost.unwrap_or(0), 0, "{report:?}");
+    assert_eq!(report.audio.invalid, 0, "{report:?}");
+    drop(rig.host);
 }

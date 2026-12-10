@@ -134,6 +134,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
     private lateinit var surfaceView: SurfaceView
     private lateinit var keyboardView: KeyboardView
     private lateinit var statsView: TextView
+    /** Kotak rincian (statistik + tombol ganti jalur Punched/Relay); diketuk lewat pil kiri atas. */
+    private lateinit var statsBox: LinearLayout
+    private lateinit var pathButton: TextView
     private lateinit var messageView: TextView
     private lateinit var padView: PadOverlayView
     private lateinit var briefView: TextView
@@ -193,7 +196,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
             setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
             setOnClickListener {
                 showStats = !showStats
-                statsView.visibility = if (showStats) View.VISIBLE else View.GONE
+                statsBox.visibility = if (showStats) View.VISIBLE else View.GONE
             }
         }
         root.addView(briefView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
@@ -204,9 +207,23 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
             textSize = 11f
             background = pill(0xB30E1014.toInt())
             setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-            visibility = View.GONE
         }
-        root.addView(statsView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+        // Tombol ganti jalur video/audio (Punched <-> Relay) di tengah sesi; hanya tampil bila P2P dipakai di sesi ini.
+        pathButton = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            background = pill(0xE02563EB.toInt())
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            visibility = View.GONE
+            setOnClickListener { Native.togglePath() }
+        }
+        statsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(statsView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(pathButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6f) })
+        }
+        root.addView(statsBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
             setMargins(dp(14f), dp(44f), 0, 0)
         })
 
@@ -422,6 +439,13 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
                 // Statistik pertama tiba = gambar sudah mengalir.
                 messageView.visibility = View.GONE
                 statsView.text = status
+                // Baris "Punched"/"Relay" (sebelum baris Decode) ada hanya bila P2P dipakai di sesi ini.
+                val lines = status.lines().map { it.trim() }
+                when {
+                    "Punched" in lines -> { pathButton.text = "Punched aktif · ketuk untuk pindah ke Relay"; pathButton.visibility = View.VISIBLE }
+                    "Relay" in lines -> { pathButton.text = "Relay · ketuk untuk coba Punched"; pathButton.visibility = View.VISIBLE }
+                    else -> pathButton.visibility = View.GONE
+                }
                 val brief = Native.brief(current)
                 if (brief.isNotEmpty()) briefView.text = brief
             } else if (status.isNotEmpty()) {
@@ -631,7 +655,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, InputManager.InputDev
         editBar.visibility = if (on) View.VISIBLE else View.GONE
         iconBar.visibility = if (on) View.GONE else View.VISIBLE
         briefView.visibility = if (on) View.GONE else View.VISIBLE
-        if (on) statsView.visibility = View.GONE else if (showStats) statsView.visibility = View.VISIBLE
+        if (on) statsBox.visibility = View.GONE else if (showStats) statsBox.visibility = View.VISIBLE
         padView.invalidate()
         syncIcons()
     }

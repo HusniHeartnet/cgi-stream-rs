@@ -440,6 +440,7 @@ pub fn run<R: Send + 'static>(options: SdlOptions, session: impl FnOnce(SdlSink,
                                 }
                                 Shortcut::ToggleStats => show_stats = !show_stats,
                                 Shortcut::ToggleMic => crate::video::note(crate::mic::toggle_notice()),
+                                Shortcut::TogglePath => crate::p2p::request_toggle(),
                             }
                             continue;
                         }
@@ -555,7 +556,7 @@ pub fn run<R: Send + 'static>(options: SdlOptions, session: impl FnOnce(SdlSink,
             }
         }
         if let Some((picture, received)) = latest {
-            let stats = show_stats.then(|| format!("{network}\n{local_line}\nRenderer SDL: {renderer_name}\nCtrl+Alt+Shift+S: tutup statistik"));
+            let stats = show_stats.then(|| format!("{}\n{local_line}\nRenderer SDL: {renderer_name}\nCtrl+Alt+Shift+S: tutup statistik", crate::session::with_path_hint(&network)));
             let started = Instant::now();
             match window.present(&picture, stats.as_deref(), warning.as_deref()) {
                 Ok(rect) => picture_rect = rect,
