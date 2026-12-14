@@ -108,6 +108,7 @@ pub(crate) fn listen_for_pings(host: Arc<Host>, socket: UdpSocket, which: P2pSoc
     // Lebih besar dari PROBE_LEN (25) dan ping (20) dengan sisa; datagram lain hanya dibaca untuk dibuang.
     let mut buffer = [0u8; 128];
     let name = if which == P2pSocket::Video { "video" } else { "audio" };
+    let mut direct_probes = crate::p2p::DirectProbeLog::default();
     loop {
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
@@ -119,10 +120,14 @@ pub(crate) fn listen_for_pings(host: Arc<Host>, socket: UdpSocket, which: P2pSoc
                     crate::p2p::Handled::Nothing => {}
                     crate::p2p::Handled::Reply(ack) => {
                         let _ = socket.send_to(&ack, from);
+                        if direct_probes.first_from(from) {
+                            host.log(|| format!("p2p: PROBE tiba di {name} dari {} (arah client -> host tembus)", crate::p2p::source_label(from)));
+                        }
                     }
                     crate::p2p::Handled::ReplyAndProbe { ack, launch_id } => {
                         let _ = socket.send_to(&ack, from);
-                        host.log(|| format!("p2p: PROBE sah di {name}, semburan PROBE ke kandidat client dimulai lagi"));
+                        direct_probes.first_from(from);
+                        host.log(|| format!("p2p: PROBE sah di {name} dari {}, semburan PROBE ke kandidat client dimulai lagi", crate::p2p::source_label(from)));
                         crate::p2p::spawn_probes(host.clone(), launch_id);
                     }
                     crate::p2p::Handled::PathChanged { direct } => host.log(|| format!("p2p: tujuan {name} pindah ke jalur {}", if direct { "langsung" } else { "relay" })),

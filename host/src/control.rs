@@ -9,12 +9,13 @@
 //! dibuktikan dengan Moonlight asli, lihat README.
 
 use std::collections::HashSet;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cgi_stream_common::path_socket::{PathHandle, PathSocket};
 use cgi_stream_proto::input::{self as wire_input, InputEvent};
 use cgi_stream_proto::control::{packet_type, Origin};
 use rusty_enet as enet;
@@ -144,17 +145,60 @@ impl InputPath {
 pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Command>) {
     let waiter = socket.try_clone().ok();
     let settings = enet::HostSettings { peer_limit: 8, ..Default::default() };
-    let mut enet = match enet::Host::new(socket, settings) {
+    // Kontrol langsung (P2P tahap 2): hanya bila host menawarkannya (`--p2p` + soket kontrol dual-stack). Selain itu ENet
+    // memakai soket polos persis seperti dulu.
+    let direct_reply = host.p2p.as_ref().and_then(|p| p.control.as_ref()).and_then(|_| socket.try_clone().ok());
+    let Some(reply) = direct_reply else {
+        let enet = match enet::Host::new(socket, settings) {
+            Ok(enet) => enet,
+            Err(_) => {
+                host.log(|| "kanal kontrol: ENet gagal dimulai".into());
+                return;
+            }
+        };
+        return run(host, enet, waiter, None, commands);
+    };
+    let handle_cell = Arc::new(std::sync::OnceLock::new());
+    let demux = crate::p2p::control_demux(host.clone(), reply, handle_cell.clone());
+    let Ok((path_socket, handle)) = PathSocket::new(socket, None, Some(demux)) else {
+        host.log(|| "kanal kontrol: PathSocket gagal dibuat".into());
+        return;
+    };
+    let _ = handle_cell.set(handle.clone());
+    let enet = match enet::Host::new(path_socket, settings) {
         Ok(enet) => enet,
         Err(_) => {
             host.log(|| "kanal kontrol: ENet gagal dimulai".into());
             return;
         }
     };
+    host.log(|| "kanal kontrol: soket dual-stack, kontrol langsung ditawarkan".into());
+    run(host, enet, waiter, Some(handle), commands)
+}
+
+/// Putaran kanal kontrol. `path` ada hanya bila soketnya `PathSocket` (kontrol langsung ditawarkan).
+fn run<S: enet::Socket<Address = SocketAddr>>(host: Arc<Host>, mut enet: enet::Host<S>, waiter: Option<UdpSocket>, path: Option<PathHandle>, commands: Receiver<Command>) {
+    // Peer yang alamat relay-nya menjadi alamat virtual V di `PathSocket` (dibersihkan saat peer itu putus).
+    let mut virtual_peer: Option<enet::PeerID> = None;
+    let mut path_was_direct = false;
     // Peer yang sedang memegang sesi stream menurut thread ini.
     let mut active: Option<enet::PeerID> = None;
     let mut input = InputPath::default();
     loop {
+        // Catat perpindahan jalur kontrol (jendela langsung dibuka/habis); ENet sendiri tidak sadar.
+        if let Some(path) = &path {
+            let direct = path.direct_addr();
+            if direct.is_some() != path_was_direct {
+                path_was_direct = direct.is_some();
+                if path_was_direct {
+                    host.control_direct_switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                host.log(|| match direct {
+                    Some(address) => format!("Jalur kontrol: langsung ({address})"),
+                    None => "Jalur kontrol: relay (tanpa PING kontrol bertanda dalam 1,5 dtk)".into(),
+                });
+            }
+        }
         while let Ok(Command::Terminate(only)) = commands.try_recv() {
             let taken = {
                 let mut stream = host.stream.lock().unwrap();
@@ -178,6 +222,13 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Comma
         if let Some(peer) = active.filter(|peer| wanted != Some(peer.0)) {
             enet.peer_mut(peer).disconnect_later(0);
             active = None;
+            if let Some(path) = &path {
+                // Lepas alamat virtual SEKARANG, bukan menunggu peer lama timeout: client baru (resume/sesi baru) menyambung
+                // dari port relay lain dan CONNECT-nya tidak boleh dibuang `PathSocket` sebagai "alamat asing".
+                path.set_virtual(None);
+                path.clear_direct();
+                virtual_peer = None;
+            }
             input.release(&host);
             host.send_mic(None);
         }
@@ -214,12 +265,26 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Comma
             enet::EventNoRef::Connect { peer, data } => {
                 if claim(&host, peer.0, data) {
                     active = Some(peer);
+                    // Alamat relay client menjadi alamat virtual V; jalur langsung hanya mengganti tujuan nyata. HANYA bila sesi ini
+                    // menyepakati kontrol langsung (`c=`): client tanpa itu (Moonlight/client lama) diperlakukan persis seperti dulu,
+                    // tanpa penyaring alamat.
+                    if let Some(path) = &path {
+                        if session_agreed_direct_control(&host) {
+                            path.set_virtual(enet.peer_mut(peer).address());
+                            virtual_peer = Some(peer);
+                        }
+                    }
                 } else {
                     host.log(|| "kanal kontrol: sambungan ditolak (tidak cocok dengan sesi mana pun)".into());
                     enet.peer_mut(peer).disconnect_now(0);
                 }
             }
             enet::EventNoRef::Disconnect { peer, .. } => {
+                if let (Some(path), true) = (&path, virtual_peer == Some(peer)) {
+                    path.set_virtual(None);
+                    path.clear_direct();
+                    virtual_peer = None;
+                }
                 {
                     let mut stream = host.stream.lock().unwrap();
                     if let Some(session) = stream.as_ref().filter(|s| s.peer == Some(peer.0)) {
@@ -234,7 +299,10 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Comma
                 }
             }
             enet::EventNoRef::Receive { peer, packet, .. } => {
-                match receive(&host, peer.0, packet.data()) {
+                // Selama jendela langsung terbuka, datagram ENet bisa datang dari internet (bukan hanya dari relay di dalam
+                // WireGuard) dan isinya tidak diautentikasi ENet: pesan yang gagal didekripsi dibuang, tidak menghentikan sesi.
+                let lenient = path.as_ref().is_some_and(|p| p.direct_addr().is_some());
+                match receive(&host, peer.0, packet.data(), lenient) {
                     Some(Incoming::Input(event, geometry)) => input.handle(&host, &event, geometry),
                     Some(Incoming::Mic(sequence, opus)) => host.send_mic(Some((sequence, opus))),
                     None => {}
@@ -242,6 +310,11 @@ pub(crate) fn serve(host: Arc<Host>, socket: UdpSocket, commands: Receiver<Comma
             }
         }
     }
+}
+
+/// Sesi stream saat ini menyepakati kontrol langsung (client mengirim kandidat `c=` dan host menawarkannya).
+fn session_agreed_direct_control(host: &Host) -> bool {
+    host.stream.lock().unwrap().as_ref().and_then(|s| s.p2p.as_ref()).is_some_and(|p| p.control_enabled())
 }
 
 /// Client yang menyambung harus membawa `connect_data` sesi yang belum punya peer.
@@ -260,7 +333,7 @@ fn claim(host: &Host, peer: usize, connect_data: u32) -> bool {
 
 /// Proses satu paket kontrol dari peer sesi aktif. Mengembalikan kejadian input atau suara mikrofon bila paket itu
 /// sah, supaya penyuntikan/penerusannya dilakukan di luar kunci sesi.
-fn receive(host: &Host, peer: usize, packet: &[u8]) -> Option<Incoming> {
+fn receive(host: &Host, peer: usize, packet: &[u8], lenient: bool) -> Option<Incoming> {
     let mut stream = host.stream.lock().unwrap();
     let session = stream.as_mut().filter(|s| s.peer == Some(peer))?;
     match open(&session.key, Origin::Client, packet) {
@@ -291,6 +364,10 @@ fn receive(host: &Host, peer: usize, packet: &[u8]) -> Option<Incoming> {
             Some(Incoming::Input(event, Geometry { desktop, stream: stream_size }))
         }
         Err(OpenError::NotEncrypted) | Err(OpenError::Malformed) => None,
+        Err(OpenError::BadTag) if lenient => {
+            host.log(|| "kanal kontrol: pesan gagal didekripsi dari jalur langsung dibuang (sesi tetap berjalan)".into());
+            None
+        }
         Err(OpenError::BadTag) => {
             host.log(|| "kanal kontrol: pesan gagal didekripsi, sesi dihentikan".into());
             *stream = None;

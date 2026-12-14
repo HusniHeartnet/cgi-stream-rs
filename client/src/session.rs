@@ -183,6 +183,8 @@ pub struct StatusSample {
     pub latency_frames: u64,
     /// Waktu pulang-pergi ENet dan variasinya, ms.
     pub rtt: (u32, u32),
+    /// Kanal kontrol sedang lewat jalur langsung (hanya bermakna bila `udp_path` bukan `Off`).
+    pub control_direct: bool,
 }
 
 /// Pintasan ganti jalur (Ctrl+Alt+Shift+P) ditulis di SAMPING baris jalur pada panel statistik desktop. Hanya bila baris
@@ -235,6 +237,11 @@ impl StatusWindow {
         );
         if let Some(ms) = host_ms {
             text.push_str(&format!("\nLatensi host: {ms:.1} ms"));
+        }
+        // Baris "Punched"/"Relay" HARUS tetap baris terakhir (`with_path_hint`, deteksi Android); "Kontrol: langsung" ada di
+        // atasnya dan hanya muncul saat kontrol memang langsung.
+        if sample.udp_path != UdpPath::Off && sample.control_direct {
+            text.push_str("\nKontrol: langsung");
         }
         match sample.udp_path {
             UdpPath::Off => {}
@@ -397,6 +404,8 @@ pub fn run_with(
     // P2P (mati bawaan): soket video/audio dibuat SEBELUM RTSP, dual-stack, supaya port lokalnya bisa dikirim di ANNOUNCE.
     // Tanpa IPv6 global atau soket gagal: p2p tidak dipakai dan semuanya seperti biasa (tidak pernah galat sesi).
     let mut early: Option<(UdpSocket, UdpSocket)> = None;
+    // Soket kontrol dual-stack (tahap 2): hanya dipakai bila host juga menawarkan kandidat kontrol; kalau tidak dibuang.
+    let mut early_control: Option<UdpSocket> = None;
     let mut p2p_local: Option<rtsp::P2pLocal> = None;
     if options.p2p.enabled && !p2p::relay_allows_p2p(ip, options.p2p.address.is_some()) {
         progress("Jalur UDP: relay (alamat host sudah IPv6, tidak ada relay IPv4 untuk dipindah)".into());
@@ -406,7 +415,9 @@ pub fn run_with(
             Some((own, test_mode)) => match (p2p::dual_stack_socket(UDP_RECV_BUFFER), p2p::dual_stack_socket(UDP_RECV_BUFFER)) {
                 (Ok(video), Ok(audio)) => {
                     let port_of = |socket: &UdpSocket| socket.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let candidate = Candidate { video: std::net::SocketAddrV6::new(own, port_of(&video), 0, 0), audio: std::net::SocketAddrV6::new(own, port_of(&audio), 0, 0) };
+                    early_control = p2p::dual_stack_socket(UDP_RECV_BUFFER).ok();
+                    let control = early_control.as_ref().map(|socket| std::net::SocketAddrV6::new(own, port_of(socket), 0, 0));
+                    let candidate = Candidate { video: std::net::SocketAddrV6::new(own, port_of(&video), 0, 0), audio: std::net::SocketAddrV6::new(own, port_of(&audio), 0, 0), control };
                     p2p_local = Some(rtsp::P2pLocal { candidate, test_mode });
                     early = Some((video, audio));
                 }
@@ -442,12 +453,18 @@ pub fn run_with(
         }
         None => (udp_to(video_target)?, udp_to(audio_target)?),
     };
+    let control_address = SocketAddr::new(ip, negotiated.control_port);
+    let mut control_attach = None;
     let mut direct = match (dual, negotiated.p2p) {
         (true, Some(host)) => {
             progress("Jalur UDP: relay (mencoba jalur langsung IPv6)".into());
             let mut runtime = p2p::Runtime::new(&launched.key, host, options.p2p.drop_direct_after, Duration::ZERO);
             // PROBE bertanda juga ke relay (lihat `Runtime::set_relay`), supaya jalur langsung bisa kembali setelah pemain mengganti jalur.
             runtime.set_relay(video_target, audio_target);
+            // Kontrol ikut pindah hanya bila kedua sisi punya kandidat kontrol; tanpa itu ENet jalan seperti biasa.
+            if let Some(socket) = early_control.take().filter(|_| host.control.is_some()) {
+                control_attach = runtime.enable_control(socket, control_address);
+            }
             Some(runtime)
         }
         (true, None) => {
@@ -456,7 +473,11 @@ pub fn run_with(
         }
         _ => None,
     };
-    let mut link = ControlLink::connect(SocketAddr::new(ip, negotiated.control_port), negotiated.connect_data, launched.key, Duration::from_secs(10))?;
+    let mut link = ControlLink::connect_with(control_address, negotiated.connect_data, launched.key, Duration::from_secs(10), control_attach)?;
+    if let (Some(runtime), Some(handle)) = (direct.as_mut(), link.path_handle()) {
+        runtime.attach_path(handle);
+        progress("Jalur kontrol: relay (kontrol ikut pindah bersama video/audio bila jalur langsung siap)".into());
+    }
     let connected_after = started.elapsed();
     // Timer 0,5 ms, prioritas tinggi, Wi-Fi tanpa pemindaian latar selama stream (moonlight-common-c melakukan yang sama).
     #[cfg(windows)]
@@ -507,6 +528,7 @@ pub fn run_with(
     let (mut rtt_sum, mut rtt_var_sum, mut rtt_samples) = (0u64, 0u64, 0u64);
     let mut next_rtt = start + Duration::from_secs(1);
     let mut status = StatusWindow::default();
+    let mut next_control_keepalive = start;
     let mut test_toggles = options.p2p.test_toggle_at.clone();
     test_toggles.sort();
     let mut mic_sequence = 0u16;
@@ -562,6 +584,7 @@ pub fn run_with(
                     latency_sum,
                     latency_frames,
                     rtt: last_rtt,
+                    control_direct: direct.as_ref().is_some_and(|r| r.control_is_direct()),
                 };
                 let (text, warning) = status.update(sample, &params);
                 sink.status(text, warning);
@@ -609,9 +632,19 @@ pub fn run_with(
                     PathAction::ProbeFailed => progress("Jalur UDP: relay (jalur langsung tidak menjawab)".into()),
                     PathAction::ProbingByPlayer => progress("Jalur UDP: mencoba langsung (dinyalakan pemain)".into()),
                     PathAction::ForgiveLoss => loss.forgive(),
-                    PathAction::SendProbes | PathAction::SendDirectPing => {}
+                    PathAction::ControlDirect => {
+                        progress("Jalur kontrol: langsung".into());
+                        // Ping ENet pertama segera (sesudah PING bertanda): ACK-nya bukti jalur kontrol langsung hidup.
+                        next_control_keepalive = now;
+                    }
+                    PathAction::ControlRelay(reason) => progress(format!("Jalur kontrol: relay ({reason})")),
+                    PathAction::SendProbes | PathAction::SendDirectPing | PathAction::SendControlProbes | PathAction::SendControlPing | PathAction::SendControlRelayPing => {}
                 }
             }
+        }
+        if direct.as_ref().is_some_and(|r| r.control_is_direct()) && now >= next_control_keepalive {
+            link.keepalive();
+            next_control_keepalive = now + p2p::CONTROL_PING_EVERY;
         }
         let direct_mode = direct.as_ref().is_some_and(|r| r.mode() == PathMode::Direct);
         if now >= next_video_ping {
@@ -777,6 +810,15 @@ mod tests {
         assert_eq!(with_path_hint("a\nRelay"), "a\nRelay   [Ctrl+Alt+Shift+P: ganti]");
         assert_eq!(with_path_hint("Relay"), "Relay   [Ctrl+Alt+Shift+P: ganti]");
         assert_eq!(with_path_hint(&text_for(UdpPath::Direct)).lines().last(), Some("Punched   [Ctrl+Alt+Shift+P: ganti]"));
+        // Kontrol langsung: baris "Kontrol: langsung" tepat di ATAS baris jalur, baris jalur tetap yang terakhir.
+        let with_control = |path: UdpPath, control: bool| StatusWindow::default().update(StatusSample { udp_path: path, rtt: (20, 2), control_direct: control, ..Default::default() }, &params).0;
+        let direct = with_control(UdpPath::Direct, true);
+        let lines: Vec<&str> = direct.lines().collect();
+        assert_eq!(&lines[lines.len() - 2..], ["Kontrol: langsung", "Punched"], "{direct}");
+        assert_eq!(with_path_hint(&direct).lines().last(), Some("Punched   [Ctrl+Alt+Shift+P: ganti]"));
+        assert!(with_control(UdpPath::Direct, false).lines().all(|l| !l.contains("Kontrol")), "kontrol relay: tanpa baris");
+        assert!(with_control(UdpPath::Off, true).lines().all(|l| !l.contains("Kontrol") && l != "Punched" && l != "Relay"), "tanpa p2p tidak ada baris tambahan");
+        assert!(with_control(UdpPath::Relay, true).ends_with("\nKontrol: langsung\nRelay"));
         let off = text_for(UdpPath::Off);
         assert_eq!(with_path_hint(&off), off, "tanpa p2p teks tidak berubah");
         assert_eq!(with_path_hint("Latensi host: 1 ms"), "Latensi host: 1 ms");
@@ -862,7 +904,7 @@ mod tests {
             _ => unreachable!(),
         };
         let rikey = [5u8; 16];
-        let mut runtime = p2p::Runtime::new(&rikey, Candidate { video: cand(host_addr), audio: cand(audio_addr) }, None, Duration::ZERO);
+        let mut runtime = p2p::Runtime::new(&rikey, Candidate { video: cand(host_addr), audio: cand(audio_addr), control: None }, None, Duration::ZERO);
         let key = P2pKey::derive(&rikey);
         let mut video_tx = Sender::new(key.clone(), Direction::HostToClient, P2pSocket::Video);
         let mut audio_tx = Sender::new(key, Direction::HostToClient, P2pSocket::Audio);

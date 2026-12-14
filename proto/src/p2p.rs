@@ -38,6 +38,13 @@
 //! `PROBE_LEN` lebih pendek dari semua datagram media sah (dijaga tes), jadi media asli tidak pernah dikira paket p2p.
 //! Penerima menyimpan satu `Receiver` per soket (jendela anti-ulang per soket).
 //!
+//! # Kontrol langsung (`Socket::Control`, kunci kandidat `c=`)
+//! Kanal kontrol ENet (dasar+10) boleh ikut pindah ke jalur langsung bila KEDUA sisi menawarkan `c=[addr]:port` di
+//! kandidatnya (`Candidate::control`). Tanpa `c=` di salah satu sisi kontrol tetap lewat relay. Paket p2p kontrol
+//! memakai jenis yang sama (PROBE/ACK/PING) dengan `Socket::Control` di nonce (ruang nonce + penghitung sendiri).
+//! Pemakai: `cgi_stream_common::path_socket::PathSocket` menangani pengalihan alamat ENet; host dan client hanya
+//! memberinya hook demux yang memanggil `Receiver::classify` dengan `Socket::Control`.
+//!
 //! # Alamat
 //! Soket dual-stack menampilkan peer IPv4 sebagai `::ffff:a.b.c.d`; pakai `normalize_addr` di setiap titik yang
 //! membandingkan/menyimpan alamat. `is_mapped_v4` membedakan relay (IPv4) dari IPv6 asli.
@@ -119,6 +126,8 @@ impl Direction {
 pub enum Socket {
     Video = 1,
     Audio = 2,
+    /// Kanal kontrol ENet (dasar+10). Byte soket 3 di nonce = ruang nonce terpisah dari Video/Audio.
+    Control = 3,
 }
 
 /// Subkunci p2p (16 byte), diturunkan dari `rikey`.
@@ -280,17 +289,23 @@ impl Receiver {
     }
 }
 
-/// Alamat IPv6 host/client untuk satu sesi: soket video dan audio.
+/// Alamat IPv6 host/client untuk satu sesi: soket video dan audio, plus (opsional) soket kontrol ENet.
+/// `control` = None berarti sisi itu tidak menawarkan kontrol langsung: kontrol tetap lewat relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub video: SocketAddrV6,
     pub audio: SocketAddrV6,
+    pub control: Option<SocketAddrV6>,
 }
 
 impl Candidate {
-    /// Nilai atribut: `v=[addr]:port;a=[addr]:port`.
+    /// Nilai atribut: `v=[addr]:port;a=[addr]:port` (+ `;c=[addr]:port` bila `control` ada).
     pub fn to_sdp_value(&self) -> String {
-        format!("v={};a={}", format_addr(&self.video), format_addr(&self.audio))
+        let mut text = format!("v={};a={}", format_addr(&self.video), format_addr(&self.audio));
+        if let Some(control) = &self.control {
+            text.push_str(&format!(";c={}", format_addr(control)));
+        }
+        text
     }
 
     /// Baris SDP lengkap tanpa pemisah baris: `a=x-cgi-p2p:v=...;a=...`.
@@ -298,9 +313,10 @@ impl Candidate {
         format!("a={}:{}", SDP_ATTRIBUTE, self.to_sdp_value())
     }
 
-    /// Baca nilai atribut. Kunci `v` dan `a` wajib tepat satu kali; kunci lain diabaikan; hanya IPv6 bertanda kurung.
+    /// Baca nilai atribut. Kunci `v` dan `a` wajib tepat satu kali, `c` (kontrol) boleh tidak ada tetapi tidak boleh
+    /// ganda; kunci lain diabaikan; hanya IPv6 bertanda kurung. Nilai `c` yang rusak = galat (seperti `v`/`a`).
     pub fn parse(value: &str) -> Result<Candidate, WireError> {
-        let (mut video, mut audio) = (None, None);
+        let (mut video, mut audio, mut control) = (None, None, None);
         for part in value.trim().split(';') {
             let part = part.trim();
             if part.is_empty() {
@@ -310,6 +326,7 @@ impl Candidate {
             let slot = match name {
                 "v" => &mut video,
                 "a" => &mut audio,
+                "c" => &mut control,
                 _ => continue,
             };
             if slot.is_some() {
@@ -317,12 +334,12 @@ impl Candidate {
             }
             *slot = Some(parse_addr(addr)?);
         }
-        Ok(Candidate { video: video.ok_or(WireError::Invalid("atribut p2p: alamat video hilang"))?, audio: audio.ok_or(WireError::Invalid("atribut p2p: alamat audio hilang"))? })
+        Ok(Candidate { video: video.ok_or(WireError::Invalid("atribut p2p: alamat video hilang"))?, audio: audio.ok_or(WireError::Invalid("atribut p2p: alamat audio hilang"))?, control })
     }
 
     /// Kedua alamat global unicast (syarat mode produksi).
     pub fn is_global(&self) -> bool {
-        is_global_ipv6(self.video.ip()) && is_global_ipv6(self.audio.ip())
+        is_global_ipv6(self.video.ip()) && is_global_ipv6(self.audio.ip()) && self.control.map_or(true, |c| is_global_ipv6(c.ip()))
     }
 }
 
@@ -377,7 +394,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips_in_both_directions_and_sockets() {
         for dir in [Direction::ClientToHost, Direction::HostToClient] {
-            for socket in [Socket::Video, Socket::Audio] {
+            for socket in [Socket::Video, Socket::Audio, Socket::Control] {
                 for kind in [Kind::Probe, Kind::Ack, Kind::Ping] {
                     let wire = seal(&key(), dir, socket, kind, 0x0102_0304_0506);
                     assert_eq!(wire.len(), PROBE_LEN);
@@ -385,8 +402,11 @@ mod tests {
                     assert_eq!(open(&key(), dir, socket, &wire), Some(Packet { kind, counter: 0x0102_0304_0506 }));
                     // arah atau soket yang salah = tag gagal
                     assert_eq!(open(&key(), dir.opposite(), socket, &wire), None);
-                    let other = if socket == Socket::Video { Socket::Audio } else { Socket::Video };
-                    assert_eq!(open(&key(), dir, other, &wire), None);
+                    for other in [Socket::Video, Socket::Audio, Socket::Control] {
+                        if other != socket {
+                            assert_eq!(open(&key(), dir, other, &wire), None, "soket {other:?} tidak boleh menerima paket {socket:?}");
+                        }
+                    }
                 }
             }
         }
@@ -466,7 +486,7 @@ mod tests {
     fn nonce_never_collides_with_video_control_or_rtsp_ivs() {
         for counter in [0u64, 1, 2, 255, 0x0102_0304, u64::MAX] {
             for dir in [Direction::ClientToHost, Direction::HostToClient] {
-                for socket in [Socket::Video, Socket::Audio] {
+                for socket in [Socket::Video, Socket::Audio, Socket::Control] {
                     for kind in [Kind::Probe, Kind::Ack, Kind::Ping] {
                         let n = p2p_nonce(counter, dir, socket, kind);
                         assert_ne!(n, video_iv(counter));
@@ -484,6 +504,28 @@ mod tests {
         for other in [b'V', b'C', b'R'] {
             assert_ne!(other, b'P');
         }
+    }
+
+    #[test]
+    fn control_nonce_space_is_disjoint_from_video_and_audio() {
+        let mut seen = std::collections::HashSet::new();
+        for counter in [0u64, 1, 2, 300, u64::MAX] {
+            for dir in [Direction::ClientToHost, Direction::HostToClient] {
+                for socket in [Socket::Video, Socket::Audio, Socket::Control] {
+                    for kind in [Kind::Probe, Kind::Ack, Kind::Ping] {
+                        assert!(seen.insert(p2p_nonce(counter, dir, socket, kind)), "nonce kembar");
+                    }
+                }
+            }
+        }
+        // paket kontrol punya penerima/pengirim sendiri dengan penghitung sendiri
+        let mut tx = Sender::new(key(), Direction::ClientToHost, Socket::Control);
+        let mut rx = Receiver::new(key(), Direction::ClientToHost, Socket::Control);
+        let mut video_rx = Receiver::new(key(), Direction::ClientToHost, Socket::Video);
+        let ping = tx.make(Kind::Ping);
+        assert_eq!(video_rx.classify(&ping), Class::Media, "paket kontrol bukan p2p di soket video");
+        assert_eq!(rx.classify(&ping), Class::P2p(Packet { kind: Kind::Ping, counter: 1 }));
+        assert_eq!(rx.classify(&ping), Class::Replay);
     }
 
     #[test]
@@ -527,6 +569,29 @@ mod tests {
         assert_eq!(c.to_sdp_line(), "a=x-cgi-p2p:v=[2402:1234::5]:48000;a=[2402:1234::5]:48002");
         assert_eq!(Candidate::parse(&c.to_sdp_value()).unwrap(), c);
         assert!(c.is_global());
+    }
+
+    #[test]
+    fn candidate_control_key_is_optional_and_round_trips() {
+        let with = Candidate::parse("v=[2402:1234::5]:48000;a=[2402:1234::5]:48002;c=[2402:1234::5]:47999").unwrap();
+        assert_eq!(with.control, Some("[2402:1234::5]:47999".parse().unwrap()));
+        assert_eq!(with.to_sdp_value(), "v=[2402:1234::5]:48000;a=[2402:1234::5]:48002;c=[2402:1234::5]:47999");
+        assert_eq!(Candidate::parse(&with.to_sdp_value()).unwrap(), with);
+        assert!(with.is_global());
+        // urutan bebas
+        let reordered = Candidate::parse("c=[2402::9]:1;a=[2402::1]:3;v=[2402::1]:2").unwrap();
+        assert_eq!(reordered.control.unwrap().port(), 1);
+        // kandidat lama (tanpa c=) tetap valid dan ditulis persis seperti dulu
+        let old = Candidate::parse("v=[2402:1234::5]:48000;a=[2402:1234::5]:48002").unwrap();
+        assert_eq!(old.control, None);
+        assert_eq!(old.to_sdp_value(), "v=[2402:1234::5]:48000;a=[2402:1234::5]:48002");
+        // alamat kontrol non-global membuat kandidat tidak global
+        let local_control = Candidate::parse("v=[2402::1]:2;a=[2402::1]:3;c=[fe80::1]:4").unwrap();
+        assert!(!local_control.is_global());
+        // kunci c rusak atau ganda = galat
+        for bad in ["v=[2402::1]:2;a=[2402::1]:3;c=1.2.3.4:5", "v=[2402::1]:2;a=[2402::1]:3;c=[2402::1]:0", "v=[2402::1]:2;a=[2402::1]:3;c=[2402::1]:5;c=[2402::1]:6", "v=[2402::1]:2;a=[2402::1]:3;c"] {
+            assert!(Candidate::parse(bad).is_err(), "harus galat: {bad:?}");
+        }
     }
 
     #[test]

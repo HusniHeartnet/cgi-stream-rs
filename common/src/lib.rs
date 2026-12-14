@@ -3,6 +3,7 @@
 
 pub mod crypto;
 pub mod identity;
+pub mod path_socket;
 pub mod secure;
 #[cfg(windows)]
 pub mod streaming_mode;

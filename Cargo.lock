@@ -159,6 +159,8 @@ dependencies = [
  "rand",
  "rcgen",
  "rsa",
+ "rusty_enet",
+ "socket2",
  "tempfile",
  "unsafe-libopus",
  "windows",

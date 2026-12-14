@@ -1,7 +1,11 @@
-//! Jalur langsung IPv6 untuk video dan audio (P2P tahap 1), sisi client. MATI bawaan: baru berlaku bila client dijalankan
-//! dengan `--p2p`, punya IPv6 global, dan host menawarkan atribut SDP `x-cgi-p2p` di DESCRIBE. Kontrol, RTSP, dan HTTP tetap
-//! lewat alamat relay; hanya soket UDP video dan audio yang bisa pindah jalur. Format kawat ada di `proto::p2p`.
+//! Jalur langsung IPv6 untuk video dan audio (P2P tahap 1) dan kanal kontrol ENet (tahap 2), sisi client. MATI bawaan: baru
+//! berlaku bila client dijalankan dengan `--p2p`, punya IPv6 global, dan host menawarkan atribut SDP `x-cgi-p2p` di DESCRIBE.
+//! RTSP dan HTTP tetap lewat alamat relay. Kontrol ikut pindah HANYA bila host juga menawarkan kandidat kontrol (kunci `c=`);
+//! tanpa itu kontrol tetap di relay seperti tahap 1. Format kawat ada di `proto::p2p`.
 //!
+//! Aturan kontrol: kontrol langsung hanya bila video/audio sedang `Direct` DAN "kontrol siap" (ACK kontrol sah dari alamat
+//! kontrol langsung host). Keluar dari `Direct` (mundur otomatis, pemain mematikan jalur, audio/video mati) = kontrol kembali
+//! ke relay pada tick yang sama. Kontrol juga mundur sendiri (dan menunda 10 detik) bila alamat langsung diam > 1,2 detik.
 //! Isi modul ini:
 //! - `PathMachine`: mesin keadaan MURNI (waktu masuk sebagai `Duration`, aksi keluar sebagai `Action`), tanpa soket.
 //! - `Runtime`: perekat ke soket (demux paket p2p, balas ACK, kirim PROBE dan PING bertanda).
@@ -9,7 +13,10 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use cgi_stream_common::path_socket::PathHandle;
 
 use cgi_stream_proto::p2p::{self as wire, Candidate, Class, Direction, Kind, P2pKey, Receiver, Sender, Socket};
 
@@ -31,6 +38,15 @@ pub const BURST_COUNT: u8 = 3;
 pub const BURST_GAP: Duration = Duration::from_millis(50);
 /// Penghitungan paket hilang diabaikan selama ini setelah tiap perpindahan jalur.
 pub const LOSS_GRACE: Duration = Duration::from_millis(200);
+/// Kontrol langsung mundur sendiri bila tidak ada datagram sah dari alamat langsung host selama ini (lalu ditunda `RETRY_EVERY`).
+pub const CONTROL_DEAD_AFTER: Duration = Duration::from_millis(1200);
+/// Selama kontrol langsung, PING(Control) bertanda tiap ini (host mengikuti pengirimnya selama ping terakhir < 1,5 detik).
+pub const CONTROL_PING_EVERY: Duration = Duration::from_millis(500);
+/// Selama kontrol langsung, satu PING(Control) bertanda ke alamat RELAY tiap ini: menjaga pemetaan NAT rumah pemain dan conntrack
+/// relay tetap hidup, supaya alamat virtual V di host (alamat sumber relay saat connect) masih benar ketika kontrol mundur ke relay.
+pub const CONTROL_RELAY_KEEPALIVE: Duration = Duration::from_secs(5);
+/// Kegagalan kontrol langsung (diam > `CONTROL_DEAD_AFTER`) yang ditoleransi per sesi; sesudahnya kontrol dikunci ke relay.
+pub const MAX_CONTROL_FAILURES: u32 = 3;
 
 /// Opsi dari baris perintah. Bawaan = mati.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -153,6 +169,16 @@ pub enum Action {
     ForgiveLoss,
     /// Pemain menyalakan jalur langsung lagi: percobaan baru dimulai (PROBE dikirim pada tick berikutnya).
     ProbingByPlayer,
+    /// Kontrol belum siap padahal video/audio sudah langsung: kirim PROBE(Control) lagi (ke relay lalu alamat langsung).
+    SendControlProbes,
+    /// Kirim PING(Control) bertanda ke alamat kontrol langsung host (perpindahan: 3 kali berjarak 50 ms, lalu tiap 500 ms).
+    SendControlPing,
+    /// Selama kontrol langsung: PING(Control) bertanda ke alamat relay kontrol (penjaga pemetaan NAT/conntrack jalur relay).
+    SendControlRelayPing,
+    /// Kontrol pindah ke jalur langsung (video/audio langsung DAN kontrol siap).
+    ControlDirect,
+    /// Kontrol kembali ke relay seketika (alasan untuk log).
+    ControlRelay(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -198,12 +224,34 @@ pub struct PathMachine {
     burst_left: u8,
     next_burst: Duration,
     forgive_at: Option<Duration>,
+    /// Host menawarkan kandidat kontrol dan soket kontrol client siap: kontrol boleh ikut pindah.
+    control_supported: bool,
+    /// ACK kontrol sah dari alamat kontrol langsung host sudah terdengar di percobaan ini.
+    ready_control: bool,
+    /// Kontrol sedang lewat jalur langsung.
+    control_direct: bool,
+    /// Sebelum waktu ini kontrol tidak boleh pindah ke langsung (penundaan setelah kontrol langsung mati).
+    control_blocked_until: Duration,
+    /// Batas PROBE(Control) tambahan saat video/audio sudah langsung tetapi kontrol belum siap.
+    ctrl_probe_until: Duration,
+    next_ctrl_probe: Duration,
+    ctrl_burst_left: u8,
+    ctrl_next_burst: Duration,
+    ctrl_next_ping: Duration,
+    ctrl_next_relay_ping: Duration,
+    /// Berapa kali kontrol langsung gagal di sesi ini; mencapai `MAX_CONTROL_FAILURES` = kontrol tetap relay sampai sesi usai.
+    control_failures: u32,
 }
 
 impl PathMachine {
     /// Mulai langsung dalam fase probing (percobaan pertama) pada waktu `now`: ACK host bisa tiba segera setelah probe pertama
     /// client dan tetap harus dihitung.
     pub fn start(now: Duration) -> PathMachine {
+        PathMachine::start_with(now, false)
+    }
+
+    /// Seperti `start`; `control` = kontrol ikut dikelola mesin (tanpa itu perilakunya persis tahap 1).
+    pub fn start_with(now: Duration, control: bool) -> PathMachine {
         let mut machine = PathMachine {
             mode: Mode::Relay,
             attempts: 0,
@@ -226,6 +274,17 @@ impl PathMachine {
             burst_left: 0,
             next_burst: now,
             forgive_at: None,
+            control_supported: control,
+            ready_control: false,
+            control_direct: false,
+            control_blocked_until: Duration::ZERO,
+            ctrl_probe_until: Duration::ZERO,
+            next_ctrl_probe: now,
+            ctrl_burst_left: 0,
+            ctrl_next_burst: now,
+            ctrl_next_ping: now,
+            ctrl_next_relay_ping: now,
+            control_failures: 0,
         };
         machine.begin_probing(now);
         machine
@@ -233,6 +292,75 @@ impl PathMachine {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Kontrol sedang lewat jalur langsung.
+    pub fn control_direct(&self) -> bool {
+        self.control_direct
+    }
+
+    pub fn control_supported(&self) -> bool {
+        self.control_supported
+    }
+
+    /// Aktifkan pengelolaan kontrol (dipanggil sebelum tick pertama, setelah soket kontrol dan kandidat host diketahui).
+    pub fn set_control_supported(&mut self, on: bool) {
+        self.control_supported = on;
+    }
+
+    /// ACK kontrol sah dari alamat kontrol langsung host terdengar (bukti dua arah: PROBE kita sampai dan jawabannya kembali).
+    /// Diabaikan di luar probing/langsung dan selama penundaan setelah kontrol langsung mati.
+    pub fn heard_control(&mut self, now: Duration) {
+        if self.control_supported && !self.control_locked() && self.mode != Mode::Relay && now >= self.control_blocked_until {
+            self.ready_control = true;
+        }
+    }
+
+    /// Kontrol langsung diam terlalu lama (> `CONTROL_DEAD_AFTER`): kembali ke relay dan tunda percobaan `RETRY_EVERY`.
+    pub fn control_failed(&mut self, now: Duration) -> Option<Action> {
+        if !self.control_direct {
+            return None;
+        }
+        self.control_direct = false;
+        self.ready_control = false;
+        self.control_failures += 1;
+        self.control_blocked_until = now + RETRY_EVERY;
+        self.ctrl_probe_until = self.control_blocked_until + PROBE_FOR;
+        self.next_ctrl_probe = self.control_blocked_until;
+        self.ctrl_burst_left = 0;
+        if self.control_locked() {
+            // Tanpa batas, jalur yang menjatuhkan datagram ENet besar (PMTU) akan berkedip tiap ~12 dtk selama sesi.
+            self.ctrl_probe_until = Duration::ZERO;
+            return Some(Action::ControlRelay("kontrol langsung gagal berulang, tetap di relay"));
+        }
+        Some(Action::ControlRelay("kontrol langsung tidak menjawab"))
+    }
+
+    /// Kontrol sudah gagal `MAX_CONTROL_FAILURES` kali: tetap relay untuk sisa sesi.
+    pub fn control_locked(&self) -> bool {
+        self.control_failures >= MAX_CONTROL_FAILURES
+    }
+
+    /// Samakan jalur kontrol dengan keadaan video/audio: langsung hanya bila `Direct` + kontrol siap; selain itu relay.
+    fn sync_control(&mut self, now: Duration) -> Vec<Action> {
+        let want = self.control_supported && !self.control_locked() && self.mode == Mode::Direct && self.ready_control && now >= self.control_blocked_until;
+        if want && !self.control_direct {
+            self.control_direct = true;
+            self.ctrl_burst_left = BURST_COUNT;
+            self.ctrl_next_burst = now;
+            self.ctrl_next_ping = now + CONTROL_PING_EVERY;
+            self.ctrl_next_relay_ping = now;
+            vec![Action::ControlDirect]
+        } else if !want && self.control_direct {
+            self.control_direct = false;
+            self.ctrl_burst_left = 0;
+            if self.mode != Mode::Direct {
+                self.ready_control = false;
+            }
+            vec![Action::ControlRelay("video/audio kembali ke relay")]
+        } else {
+            Vec::new()
+        }
     }
 
     fn begin_probing(&mut self, now: Duration) {
@@ -243,6 +371,7 @@ impl PathMachine {
         self.next_probe = now;
         self.ready_video = false;
         self.ready_audio = false;
+        self.ready_control = false;
     }
 
     /// ACK sah dari alamat host (kandidat) untuk PROBE KITA terdengar di `socket`: bukti dua arah (PROBE kita sampai ke host
@@ -254,6 +383,7 @@ impl PathMachine {
         match socket {
             Socket::Video => self.ready_video = true,
             Socket::Audio => self.ready_audio = true,
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         }
         if self.ready_video && self.ready_audio {
             self.mode = Mode::Direct;
@@ -265,6 +395,8 @@ impl PathMachine {
             self.burst_left = BURST_COUNT;
             self.next_burst = now;
             self.forgive_at = Some(now + LOSS_GRACE);
+            self.ctrl_probe_until = now + PROBE_FOR;
+            self.next_ctrl_probe = now;
         }
     }
 
@@ -293,6 +425,7 @@ impl PathMachine {
         self.retry_at = now + RETRY_EVERY;
         self.burst_left = 0;
         self.forgive_at = Some(now + LOSS_GRACE);
+        self.ready_control = false;
         Action::SwitchedToRelay(reason)
     }
 
@@ -300,6 +433,12 @@ impl PathMachine {
     /// perpindahan); dari Probing = batal ke relay; selama dilarang `tick` tidak pernah memulai probing. Izin = jumlah
     /// percobaan di-reset lalu probing langsung dimulai.
     pub fn set_enabled(&mut self, now: Duration, on: bool) -> Vec<Action> {
+        let mut actions = self.set_enabled_inner(now, on);
+        actions.extend(self.sync_control(now));
+        actions
+    }
+
+    fn set_enabled_inner(&mut self, now: Duration, on: bool) -> Vec<Action> {
         if on == self.enabled {
             return Vec::new();
         }
@@ -311,6 +450,7 @@ impl PathMachine {
                     self.mode = Mode::Relay;
                     self.ready_video = false;
                     self.ready_audio = false;
+                    self.ready_control = false;
                     vec![Action::SwitchedToRelay("dimatikan pemain")]
                 }
                 Mode::Relay => Vec::new(),
@@ -327,6 +467,12 @@ impl PathMachine {
     /// (dimatikan); selain itu (relay, termasuk setelah mundur otomatis atau percobaan habis) -> coba langsung sekarang.
     /// Sedang probing = sudah dalam perjalanan ke langsung, jadi tidak diapa-apakan.
     pub fn toggle(&mut self, now: Duration) -> Vec<Action> {
+        let mut actions = self.toggle_inner(now);
+        actions.extend(self.sync_control(now));
+        actions
+    }
+
+    fn toggle_inner(&mut self, now: Duration) -> Vec<Action> {
         match self.mode {
             Mode::Direct => self.set_enabled(now, false),
             Mode::Probing => {
@@ -372,11 +518,37 @@ impl PathMachine {
                         self.audio_expected = false;
                     }
                     actions.push(self.fall_back(now, if audio_dead { "audio dari jalur langsung berhenti" } else { "video dari jalur langsung berhenti" }));
-                } else if self.burst_left > 0 && now >= self.next_burst {
-                    self.burst_left -= 1;
-                    self.next_burst = now + BURST_GAP;
-                    actions.push(Action::SendDirectPing);
+                } else {
+                    if self.burst_left > 0 && now >= self.next_burst {
+                        self.burst_left -= 1;
+                        self.next_burst = now + BURST_GAP;
+                        actions.push(Action::SendDirectPing);
+                    }
+                    // Kontrol belum siap padahal video/audio sudah langsung (PROBE kontrol lebih awal tidak terjawab): coba lagi
+                    // selama `PROBE_FOR` (PROBE di fase probing hanya jalan sampai video/audio siap).
+                    if self.control_supported && !self.control_locked() && !self.ready_control && now >= self.control_blocked_until && now < self.ctrl_probe_until && now >= self.next_ctrl_probe {
+                        self.next_ctrl_probe = now + PROBE_EVERY;
+                        actions.push(Action::SendControlProbes);
+                    }
                 }
+            }
+        }
+        // Kontrol mengikuti video/audio pada tick yang sama (mundur = relay seketika), lalu jadwal ping bertanda kontrol.
+        actions.extend(self.sync_control(now));
+        if self.control_direct {
+            if now >= self.ctrl_next_relay_ping {
+                self.ctrl_next_relay_ping = now + CONTROL_RELAY_KEEPALIVE;
+                actions.push(Action::SendControlRelayPing);
+            }
+            if self.ctrl_burst_left > 0 {
+                if now >= self.ctrl_next_burst {
+                    self.ctrl_burst_left -= 1;
+                    self.ctrl_next_burst = now + BURST_GAP;
+                    actions.push(Action::SendControlPing);
+                }
+            } else if now >= self.ctrl_next_ping {
+                self.ctrl_next_ping = now + CONTROL_PING_EVERY;
+                actions.push(Action::SendControlPing);
             }
         }
         if self.forgive_at.is_some_and(|at| now >= at) {
@@ -398,6 +570,7 @@ impl PathMachine {
 /// Keadaan p2p satu sesi stream: kunci, kandidat host, penerima/pengirim per soket, dan mesin jalur.
 pub struct Runtime {
     host: Candidate,
+    key: P2pKey,
     video_rx: Receiver,
     audio_rx: Receiver,
     video_tx: Sender,
@@ -408,6 +581,66 @@ pub struct Runtime {
     /// Alamat relay host untuk video/audio (tujuan ping polos). PROBE bertanda juga dikirim ke sini supaya host tahu client
     /// ingin jalur langsung lagi dan membuka lubang di router-nya, walau alamat langsung sudah lama tidak dikirimi apa pun.
     relay: Option<(SocketAddr, SocketAddr)>,
+    /// Kanal kontrol di jalur langsung (tahap 2); `None` = kontrol selalu di relay.
+    control: Option<ControlPath>,
+}
+
+/// Keadaan bersama antara `Runtime` (loop sesi) dan penyaring paket di `PathSocket` (thread ENet = thread yang sama, tetapi
+/// dipegang lewat kunci karena `Demux` harus `Send`).
+struct ControlShared {
+    rx: Receiver,
+    tx: Sender,
+    /// Alamat kontrol langsung host (dinormalkan).
+    host: SocketAddr,
+    /// Salinan soket kontrol untuk mengirim PROBE/ACK/PING bertanda (soket yang sama dengan milik ENet).
+    udp: UdpSocket,
+    /// ACK kontrol sah dari alamat langsung host sudah terdengar (diambil `Runtime::tick`).
+    acked: bool,
+    /// Uji: buang semua paket kontrol dari alamat langsung host.
+    gate: Arc<AtomicBool>,
+}
+
+struct ControlPath {
+    shared: Arc<Mutex<ControlShared>>,
+    /// Alamat relay kontrol (tujuan ENet saat relay; PROBE bertanda juga dikirim ke sini).
+    relay: SocketAddr,
+    host: SocketAddr,
+    handle: Option<PathHandle>,
+    gate: Arc<AtomicBool>,
+}
+
+impl ControlShared {
+    fn send(&self, packet: &[u8], to: SocketAddr) {
+        let _ = self.udp.send_to(packet, dual_target(to));
+    }
+}
+
+impl ControlPath {
+    /// PROBE(Control): relay DULU (penghitung lebih kecil), langsung SESUDAHNYA; alasan sama dengan video/audio.
+    fn probe(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = shared.tx.make(Kind::Probe);
+        shared.send(&packet, self.relay);
+        let packet = shared.tx.make(Kind::Probe);
+        shared.send(&packet, self.host);
+    }
+
+    fn ping(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = shared.tx.make(Kind::Ping);
+        shared.send(&packet, self.host);
+    }
+
+    /// PING(Control) ke alamat relay: host mengabaikannya (bukan alamat IPv6 asli), tetapi lalu lintasnya menjaga jalur relay hidup.
+    fn ping_relay(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = shared.tx.make(Kind::Ping);
+        shared.send(&packet, self.relay);
+    }
+
+    fn take_ack(&self) -> bool {
+        std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).acked)
+    }
 }
 
 impl Runtime {
@@ -419,11 +652,80 @@ impl Runtime {
             video_rx: Receiver::new(key.clone(), Direction::HostToClient, Socket::Video),
             audio_rx: Receiver::new(key.clone(), Direction::HostToClient, Socket::Audio),
             video_tx: Sender::new(key.clone(), Direction::ClientToHost, Socket::Video),
-            audio_tx: Sender::new(key, Direction::ClientToHost, Socket::Audio),
+            audio_tx: Sender::new(key.clone(), Direction::ClientToHost, Socket::Audio),
+            key,
             machine: PathMachine::start(now),
             drop_after,
             first_direct: None,
             relay: None,
+            control: None,
+        }
+    }
+
+    /// Nyalakan kontrol di jalur langsung. `udp` = soket kontrol dual-stack (port lokalnya sudah diumumkan di ANNOUNCE),
+    /// `relay` = alamat relay kontrol yang disambung ENet. Hanya bila host menawarkan kandidat kontrol (`c=`); kalau tidak
+    /// `None`/tidak berbuat apa-apa dan kontrol tetap di relay. Hasilnya diserahkan ke `ControlLink::connect_with`; sesudah
+    /// tersambung panggil `attach_path`.
+    pub fn enable_control(&mut self, udp: UdpSocket, relay: SocketAddr) -> Option<crate::control::ControlAttach> {
+        let host = SocketAddr::V6(self.host.control?);
+        let sender = udp.try_clone().ok()?;
+        let key = self.key.clone();
+        let gate = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(ControlShared {
+            rx: Receiver::new(key.clone(), Direction::HostToClient, Socket::Control),
+            tx: Sender::new(key, Direction::ClientToHost, Socket::Control),
+            host: wire::normalize_addr(host),
+            udp: sender,
+            acked: false,
+            gate: gate.clone(),
+        }));
+        let demux_state = shared.clone();
+        let demux: cgi_stream_common::path_socket::Demux = Box::new(move |src, data| control_datagram(&demux_state, src, data));
+        self.control = Some(ControlPath { shared, relay: wire::normalize_addr(relay), host, handle: None, gate: gate.clone() });
+        self.machine.set_control_supported(true);
+        Some(crate::control::ControlAttach { udp, demux, gate })
+    }
+
+    /// Sambungkan pegangan jalur dari `ControlLink` (sesudah ENet tersambung).
+    pub fn attach_path(&mut self, handle: PathHandle) {
+        if let Some(control) = self.control.as_mut() {
+            control.handle = Some(handle);
+        }
+    }
+
+    /// Kontrol sedang lewat jalur langsung (untuk panel statistik dan ping ENet).
+    pub fn control_is_direct(&self) -> bool {
+        self.machine.control_direct()
+    }
+
+    /// Tes: tandai audio hidup supaya mesin tidak mundur karena audio.
+    #[cfg(test)]
+    fn audio_media_for_test(&mut self, now: Duration) {
+        self.machine.audio_media(now);
+        self.machine.video_media(now);
+    }
+
+    /// Terapkan aksi kontrol dari mesin ke `PathSocket`/soket kontrol.
+    fn apply_control(&mut self, actions: &[Action]) {
+        let Some(control) = self.control.as_ref() else { return };
+        for action in actions {
+            match action {
+                Action::SendControlProbes => control.probe(),
+                Action::SendControlPing => control.ping(),
+                Action::SendControlRelayPing => control.ping_relay(),
+                // TTL panjang: kembali ke relay selalu eksplisit (`clear_direct`), bukan karena waktu.
+                Action::ControlDirect => {
+                    if let Some(handle) = &control.handle {
+                        handle.set_direct(control.host, Duration::from_secs(3600));
+                    }
+                }
+                Action::ControlRelay(_) => {
+                    if let Some(handle) = &control.handle {
+                        handle.clear_direct();
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -438,12 +740,16 @@ impl Runtime {
 
     /// Pemain mengganti jalur (lihat `PathMachine::set_enabled`). Pemanggil menangani log dan ping polos ke relay.
     pub fn set_enabled(&mut self, now: Duration, on: bool) -> Vec<Action> {
-        self.machine.set_enabled(now, on)
+        let actions = self.machine.set_enabled(now, on);
+        self.apply_control(&actions);
+        actions
     }
 
     /// Tekanan pintasan ganti jalur (lihat `PathMachine::toggle`).
     pub fn toggle(&mut self, now: Duration) -> Vec<Action> {
-        self.machine.toggle(now)
+        let actions = self.machine.toggle(now);
+        self.apply_control(&actions);
+        actions
     }
 
     pub fn mode(&self) -> Mode {
@@ -458,12 +764,29 @@ impl Runtime {
         SocketAddr::V6(match which {
             Socket::Video => self.host.video,
             Socket::Audio => self.host.audio,
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         })
     }
 
     /// Jalankan jam mesin; pemanggil menangani aksi logging/jadwal, tetapi pengiriman PROBE/PING dikerjakan di sini.
     pub fn tick(&mut self, now: Duration, video: &UdpSocket, audio: &UdpSocket) -> Vec<Action> {
-        let actions = self.machine.tick(now);
+        // Kontrol: ACK sah dari alamat langsung host = siap; uji buang paket langsung; diam > 1,2 dtk = kembali ke relay.
+        let mut early = Vec::new();
+        if let Some(control) = self.control.as_ref() {
+            if control.take_ack() {
+                self.machine.heard_control(now);
+            }
+            if let (Some(after), Some(first)) = (self.drop_after, self.first_direct) {
+                if now >= first + after {
+                    control.gate.store(true, Ordering::Relaxed);
+                }
+            }
+            if self.machine.control_direct() && control.handle.as_ref().and_then(|h| h.direct_silence()).is_some_and(|silence| silence > CONTROL_DEAD_AFTER) {
+                early.extend(self.machine.control_failed(now));
+            }
+        }
+        let mut actions = self.machine.tick(now);
+        actions.splice(0..0, early);
         for action in &actions {
             match action {
                 Action::SendProbes => {
@@ -488,6 +811,13 @@ impl Runtime {
                 _ => {}
             }
         }
+        // PROBE kontrol ikut tiap PROBE video/audio (juga ke relay kontrol: host membuka lubang ke kandidat kontrol kita).
+        if actions.contains(&Action::SendProbes) {
+            if let Some(control) = self.control.as_ref() {
+                control.probe();
+            }
+        }
+        self.apply_control(&actions);
         actions
     }
 
@@ -496,6 +826,7 @@ impl Runtime {
         let packet = match which {
             Socket::Video => self.video_tx.make(Kind::Ping),
             Socket::Audio => self.audio_tx.make(Kind::Ping),
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         };
         let _ = socket.send_to(&packet, self.host_addr(which));
     }
@@ -515,12 +846,14 @@ impl Runtime {
         let class = match which {
             Socket::Video => self.video_rx.classify(data),
             Socket::Audio => self.audio_rx.classify(data),
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         };
         match class {
             Class::Media => {
                 match which {
                     Socket::Audio => self.machine.audio_media(now),
                     Socket::Video => self.machine.video_media(now),
+                    Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
                 }
                 true
             }
@@ -532,6 +865,7 @@ impl Runtime {
                         let ack = match which {
                             Socket::Video => self.video_tx.make(Kind::Ack),
                             Socket::Audio => self.audio_tx.make(Kind::Ack),
+                            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
                         };
                         let _ = socket.send_to(&ack, src);
                         // Sengaja TIDAK menandai siap: PROBE host hanya bukti host -> kita; tunggu ACK untuk PROBE kita.
@@ -546,6 +880,33 @@ impl Runtime {
                 }
                 false
             }
+        }
+    }
+}
+
+/// Penyaring paket kontrol di `PathSocket` (dipanggil untuk datagram sepanjang PROBE_LEN). `true` = paket p2p, sudah ditangani
+/// (bukan milik ENet). PROBE dibalas ACK ke pengirimnya; ACK dari alamat kontrol langsung host = "kontrol siap". PROBE tidak
+/// pernah menandai siap (hanya bukti host -> kita).
+fn control_datagram(state: &Mutex<ControlShared>, src: SocketAddr, data: &[u8]) -> bool {
+    let mut shared = state.lock().unwrap_or_else(|e| e.into_inner());
+    let from_host = same_endpoint(src, shared.host);
+    // Uji mundur: paket kontrol dari alamat langsung host dibuang (tidak dibalas, tidak dihitung).
+    if from_host && shared.gate.load(Ordering::Relaxed) {
+        return true;
+    }
+    match shared.rx.classify(data) {
+        Class::Media => false,
+        Class::Replay => true,
+        Class::P2p(packet) => {
+            match packet.kind {
+                Kind::Probe => {
+                    let ack = shared.tx.make(Kind::Ack);
+                    shared.send(&ack, src);
+                }
+                Kind::Ack if from_host => shared.acked = true,
+                Kind::Ack | Kind::Ping => {}
+            }
+            true
         }
     }
 }
@@ -866,7 +1227,7 @@ mod tests {
         let Some((client_video, host_video)) = pair() else { return };
         let Some((client_audio, host_audio)) = pair() else { return };
         let rikey = [7u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, None, ms(0));
 
         // Sisi host (tiruan): Sender arah host -> client memakai kunci yang sama.
@@ -914,7 +1275,7 @@ mod tests {
         let Some((_client_audio, host_audio)) = pair() else { return };
         let Ok(stranger) = UdpSocket::bind("[::1]:0") else { return };
         let rikey = [9u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, None, ms(0));
         let key = P2pKey::derive(&rikey);
         let mut tx = Sender::new(key, Direction::HostToClient, Socket::Video);
@@ -929,7 +1290,7 @@ mod tests {
         let Some((client_video, host_video)) = pair() else { return };
         let Some((client_audio, host_audio)) = pair() else { return };
         let rikey = [5u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, None, ms(0));
         let key = P2pKey::derive(&rikey);
         let mut vtx = Sender::new(key.clone(), Direction::HostToClient, Socket::Video);
@@ -950,7 +1311,7 @@ mod tests {
         let Some((client_video, host_video)) = pair() else { return };
         let Some((client_audio, host_audio)) = pair() else { return };
         let rikey = [3u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, Some(secs(2)), ms(0));
         let key = P2pKey::derive(&rikey);
         let mut vtx = Sender::new(key.clone(), Direction::HostToClient, Socket::Video);
@@ -1047,7 +1408,7 @@ mod tests {
         let Some((relay_video, _)) = pair() else { return };
         let Some((relay_audio, _)) = pair() else { return };
         let rikey = [11u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, None, ms(0));
         runtime.set_relay(relay_video.local_addr().unwrap(), relay_audio.local_addr().unwrap());
         let key = P2pKey::derive(&rikey);
@@ -1081,7 +1442,7 @@ mod tests {
     fn runtime_disable_stops_probes_and_enable_probes_again() {
         let Some((client_video, host_video)) = pair() else { return };
         let Some((client_audio, host_audio)) = pair() else { return };
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&[1u8; 16], host, None, ms(0));
         assert!(runtime.enabled());
         assert!(!runtime.set_enabled(ms(10), false).is_empty());
@@ -1101,7 +1462,7 @@ mod tests {
         let Some((relay_video, _)) = pair() else { return };
         let Some((relay_audio, _)) = pair() else { return };
         let rikey = [13u8; 16];
-        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()) };
+        let host = Candidate { video: v6(host_video.local_addr().unwrap()), audio: v6(host_audio.local_addr().unwrap()), control: None };
         let mut runtime = Runtime::new(&rikey, host, None, ms(0));
         runtime.set_relay(relay_video.local_addr().unwrap(), relay_audio.local_addr().unwrap());
         runtime.tick(ms(0), &client_video, &client_audio);
@@ -1151,5 +1512,449 @@ mod tests {
         assert_eq!((m.mode(), m.enabled()), (Mode::Relay, true));
         assert_eq!(m.toggle(ms(t + 20_001)), vec![Action::ProbingByPlayer]);
         assert_eq!(m.mode(), Mode::Probing);
+    }
+
+    // --- Kontrol di jalur langsung (tahap 2) ---
+
+    /// Mesin dengan kontrol, video/audio langsung pada `at`.
+    fn direct_with_control(at: u64) -> PathMachine {
+        let mut m = PathMachine::start_with(ms(0), true);
+        m.heard(ms(at), Socket::Video);
+        m.heard(ms(at), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Direct);
+        m
+    }
+
+    fn has(actions: &[Action], wanted: Action) -> bool {
+        actions.contains(&wanted)
+    }
+
+    fn falls_back(actions: &[Action]) -> bool {
+        actions.iter().any(|a| matches!(a, Action::SwitchedToRelay(_)))
+    }
+
+    #[test]
+    fn control_never_goes_direct_without_being_ready() {
+        let mut m = direct_with_control(100);
+        let mut t = 100;
+        while t < 4000 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            let actions = m.tick(ms(t));
+            assert!(!has(&actions, Action::ControlDirect) && !m.control_direct(), "t={t}: video/audio langsung saja tidak cukup");
+            t += 50;
+        }
+        m.heard_control(ms(t));
+        let actions = m.tick(ms(t));
+        assert!(has(&actions, Action::ControlDirect) && m.control_direct(), "{actions:?}");
+    }
+
+    #[test]
+    fn control_ready_while_probing_goes_direct_on_the_tick_video_and_audio_do() {
+        let mut m = PathMachine::start_with(ms(0), true);
+        m.heard_control(ms(50));
+        assert_eq!(m.mode(), Mode::Probing);
+        assert!(!has(&m.tick(ms(60)), Action::ControlDirect), "video/audio belum langsung");
+        m.heard(ms(100), Socket::Video);
+        m.heard(ms(100), Socket::Audio);
+        let actions = m.tick(ms(100));
+        assert!(has(&actions, Action::SwitchedToDirect) && has(&actions, Action::ControlDirect), "{actions:?}");
+    }
+
+    #[test]
+    fn control_pings_three_times_50ms_apart_then_every_500ms_while_direct() {
+        let mut m = direct_with_control(0);
+        m.heard_control(ms(0));
+        let mut pings = Vec::new();
+        for t in 0..2300 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            if m.tick(ms(t)).contains(&Action::SendControlPing) {
+                pings.push(t);
+            }
+        }
+        assert_eq!(pings, vec![0, 50, 100, 500, 1000, 1500, 2000]);
+    }
+
+    #[test]
+    fn control_follows_video_and_audio_back_to_the_relay_on_the_same_tick() {
+        let mut m = direct_with_control(0);
+        m.heard_control(ms(0));
+        m.tick(ms(0));
+        assert!(m.control_direct());
+        // Audio mati -> video/audio mundur DAN kontrol relay pada tick yang sama.
+        let actions = m.tick(ms(1000));
+        assert!(falls_back(&actions) && actions.iter().any(|a| matches!(a, Action::ControlRelay(_))), "{actions:?}");
+        assert!(!m.control_direct());
+        // Sesudahnya tidak ada ping kontrol lagi.
+        let mut t = 1000;
+        while t < 4000 {
+            assert!(!has(&m.tick(ms(t)), Action::SendControlPing), "t={t}");
+            t += 50;
+        }
+    }
+
+    #[test]
+    fn player_toggle_and_disable_move_control_to_the_relay_together_with_media() {
+        let mut m = direct_with_control(0);
+        m.heard_control(ms(0));
+        m.tick(ms(0));
+        let actions = m.toggle(ms(100));
+        assert_eq!(actions, vec![Action::SwitchedToRelay("dimatikan pemain"), Action::ControlRelay("video/audio kembali ke relay")]);
+        assert!(!m.control_direct());
+        // Dinyalakan lagi: kesiapan kontrol lama TIDAK terbawa; harus ACK baru.
+        assert_eq!(m.toggle(ms(200)), vec![Action::ProbingByPlayer]);
+        m.heard(ms(250), Socket::Video);
+        m.heard(ms(250), Socket::Audio);
+        assert!(!has(&m.tick(ms(250)), Action::ControlDirect), "kontrol belum siap lagi");
+        m.heard_control(ms(300));
+        assert!(has(&m.tick(ms(300)), Action::ControlDirect));
+        assert!(m.set_enabled(ms(400), false).contains(&Action::ControlRelay("video/audio kembali ke relay")));
+    }
+
+    #[test]
+    fn silent_direct_control_falls_back_and_waits_ten_seconds_before_trying_again() {
+        let mut m = direct_with_control(0);
+        m.heard_control(ms(0));
+        m.tick(ms(0));
+        assert_eq!(m.control_failed(ms(1300)), Some(Action::ControlRelay("kontrol langsung tidak menjawab")));
+        assert!(!m.control_direct());
+        assert_eq!(m.control_failed(ms(1301)), None, "sudah relay");
+        // Video/audio tetap langsung selama itu (hanya kontrol yang mundur).
+        let mut t = 1300;
+        let mut probes = 0;
+        while t < 11_300 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            let actions = m.tick(ms(t));
+            assert!(!falls_back(&actions) && !has(&actions, Action::ControlDirect), "t={t}");
+            probes += actions.iter().filter(|a| **a == Action::SendControlProbes).count();
+            m.heard_control(ms(t)); // ACK yang tiba selama penundaan diabaikan
+            t += 50;
+        }
+        assert_eq!(probes, 0, "tidak memprobe selama penundaan");
+        // Setelah 10 detik: probe lagi (200 ms sekali, maks 5 detik); ACK baru -> kontrol langsung lagi.
+        let mut after = Vec::new();
+        while t < 16_400 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            if m.tick(ms(t)).contains(&Action::SendControlProbes) {
+                after.push(t);
+            }
+            t += 50;
+        }
+        assert_eq!(after.len(), 25, "{after:?}");
+        assert_eq!(after[0], 11_300);
+        m.heard_control(ms(t));
+        assert!(has(&m.tick(ms(t)), Action::ControlDirect));
+    }
+
+    #[test]
+    fn late_control_ack_is_probed_for_five_seconds_after_media_went_direct() {
+        let mut m = direct_with_control(1000);
+        let mut probes = 0;
+        let mut t = 1000;
+        while t < 8000 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            if m.tick(ms(t)).contains(&Action::SendControlProbes) {
+                probes += 1;
+            }
+            t += 20;
+        }
+        assert_eq!(probes, 25, "PROBE kontrol tiap 200 ms selama 5 detik sejak video/audio langsung");
+    }
+
+    #[test]
+    fn machine_without_control_support_never_emits_control_actions() {
+        let mut m = PathMachine::start(ms(0));
+        m.heard_control(ms(0));
+        m.heard(ms(10), Socket::Video);
+        m.heard(ms(10), Socket::Audio);
+        m.heard_control(ms(10));
+        let mut t = 10;
+        while t < 3000 {
+            m.audio_media(ms(t));
+            for action in m.tick(ms(t)) {
+                assert!(!matches!(action, Action::ControlDirect | Action::ControlRelay(_) | Action::SendControlPing | Action::SendControlRelayPing | Action::SendControlProbes), "{action:?}");
+            }
+            t += 50;
+        }
+        assert!(!m.control_direct() && !m.control_supported());
+    }
+
+    #[test]
+    fn direct_control_keeps_the_relay_path_warm_every_five_seconds_and_only_while_direct() {
+        let mut m = direct_with_control(0);
+        // Di relay (kontrol belum langsung) tidak ada penjaga relay: jalur itu dipakai ENet sendiri.
+        for t in (0..400).step_by(50) {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            assert!(!has(&m.tick(ms(t)), Action::SendControlRelayPing), "t={t}");
+        }
+        m.heard_control(ms(400));
+        let mut at = Vec::new();
+        let mut t = 400;
+        while t < 20_000 {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            if m.tick(ms(t)).contains(&Action::SendControlRelayPing) {
+                at.push(t);
+            }
+            t += 50;
+        }
+        assert!(m.control_direct());
+        assert_eq!(at, vec![400, 5400, 10_400, 15_400], "satu di saat pindah, lalu tiap 5 detik");
+        // Kembali ke relay: berhenti seketika.
+        m.toggle(ms(t));
+        for u in (t..t + 12_000).step_by(50) {
+            assert!(!has(&m.tick(ms(u)), Action::SendControlRelayPing), "u={u}");
+        }
+    }
+
+    #[test]
+    fn control_is_locked_to_the_relay_after_three_direct_failures() {
+        let mut m = direct_with_control(0);
+        let mut t = 0u64;
+        for failure in 1..=MAX_CONTROL_FAILURES {
+            m.audio_media(ms(t));
+            m.video_media(ms(t));
+            m.heard_control(ms(t));
+            assert!(has(&m.tick(ms(t)), Action::ControlDirect), "kegagalan ke-{failure}: harus sempat langsung");
+            t += 1300;
+            let reason = match m.control_failed(ms(t)) {
+                Some(Action::ControlRelay(reason)) => reason,
+                other => panic!("{other:?}"),
+            };
+            if failure < MAX_CONTROL_FAILURES {
+                assert_eq!(reason, "kontrol langsung tidak menjawab");
+                assert!(!m.control_locked());
+                t += RETRY_EVERY.as_millis() as u64;
+            } else {
+                assert_eq!(reason, "kontrol langsung gagal berulang, tetap di relay");
+                assert!(m.control_locked());
+            }
+        }
+        // Dikunci: tidak ada PROBE kontrol dan ACK tidak membuatnya langsung lagi, walau video/audio tetap langsung.
+        for u in (t..t + 60_000).step_by(50) {
+            m.audio_media(ms(u));
+            m.video_media(ms(u));
+            m.heard_control(ms(u));
+            let actions = m.tick(ms(u));
+            assert!(!has(&actions, Action::ControlDirect) && !has(&actions, Action::SendControlProbes) && !has(&actions, Action::SendControlRelayPing), "u={u}: {actions:?}");
+        }
+        assert_eq!(m.mode(), Mode::Direct);
+        assert!(!m.control_direct());
+    }
+
+    #[test]
+    fn control_ack_is_ignored_while_on_the_relay() {
+        let mut m = PathMachine::start_with(ms(0), true);
+        m.tick(ms(5000)); // probing habis -> relay
+        assert_eq!(m.mode(), Mode::Relay);
+        m.heard_control(ms(5100));
+        m.heard(ms(5100), Socket::Video);
+        m.heard(ms(5100), Socket::Audio);
+        assert_eq!(m.mode(), Mode::Relay);
+        assert!(!m.control_direct());
+    }
+
+    // --- Kontrol di atas soket sungguhan (loopback IPv6) ---
+
+    /// Runtime + PathSocket dengan kontrol; `host_ctl` = soket kontrol host tiruan, `relay_ctl` = tujuan relay tiruan.
+    struct ControlRig {
+        runtime: Runtime,
+        client_video: UdpSocket,
+        client_audio: UdpSocket,
+        host_video: UdpSocket,
+        host_audio: UdpSocket,
+        host_ctl: UdpSocket,
+        relay_ctl: UdpSocket,
+        client_ctl: SocketAddr,
+        path: cgi_stream_common::path_socket::PathSocket,
+        handle: PathHandle,
+        key: P2pKey,
+        /// Pengirim kontrol host tiruan (penghitung naik terus, seperti host sungguhan).
+        host_tx: Sender,
+    }
+
+    fn control_rig(drop_after: Option<Duration>) -> Option<ControlRig> {
+        let (client_video, host_video) = pair()?;
+        let (client_audio, host_audio) = pair()?;
+        let (host_ctl, relay_ctl) = pair()?;
+        let rikey = [21u8; 16];
+        let host = Candidate { video: v6(host_video.local_addr().ok()?), audio: v6(host_audio.local_addr().ok()?), control: Some(v6(host_ctl.local_addr().ok()?)) };
+        let mut runtime = Runtime::new(&rikey, host, drop_after, ms(0));
+        let ctl = dual_stack_socket(64 * 1024).ok()?;
+        let client_ctl: SocketAddr = format!("[::1]:{}", ctl.local_addr().ok()?.port()).parse().ok()?;
+        let relay_addr = relay_ctl.local_addr().ok()?;
+        let attach = runtime.enable_control(ctl, relay_addr)?;
+        let (path, handle) = cgi_stream_common::path_socket::PathSocket::new(attach.udp, Some(wire::normalize_addr(relay_addr)), Some(attach.demux)).ok()?;
+        runtime.attach_path(handle.clone());
+        Some(ControlRig { runtime, client_video, client_audio, host_video, host_audio, host_ctl, relay_ctl, client_ctl, path, handle, key: P2pKey::derive(&rikey), host_tx: Sender::new(P2pKey::derive(&rikey), Direction::HostToClient, Socket::Control) })
+    }
+
+    impl ControlRig {
+        /// Satu putaran ENet kosong: biarkan PathSocket membaca (dan menjalankan penyaring paket p2p).
+        fn pump(&mut self) {
+            use rusty_enet::Socket as _;
+            let mut buffer = [0u8; rusty_enet::MTU_MAX];
+            std::thread::sleep(ms(5));
+            while let Ok(Some(_)) = self.path.receive(&mut buffer) {}
+        }
+
+        fn make_media_direct(&mut self, at: u64) {
+            let mut vtx = Sender::new(self.key.clone(), Direction::HostToClient, Socket::Video);
+            let mut atx = Sender::new(self.key.clone(), Direction::HostToClient, Socket::Audio);
+            let (vsrc, asrc) = (self.host_video.local_addr().unwrap(), self.host_audio.local_addr().unwrap());
+            self.runtime.datagram(Socket::Video, &self.client_video, vsrc, &vtx.make(Kind::Ack), ms(at));
+            self.runtime.datagram(Socket::Audio, &self.client_audio, asrc, &atx.make(Kind::Ack), ms(at));
+        }
+
+        fn host_ack(&mut self) {
+            self.host_ctl.send_to(&self.host_tx.make(Kind::Ack), self.client_ctl).unwrap();
+        }
+    }
+
+    #[test]
+    fn control_probes_go_to_the_relay_then_the_direct_address_and_only_a_direct_ack_makes_it_ready() {
+        let Some(mut rig) = control_rig(None) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        let mut buf = [0u8; 2048];
+        let (n, _) = rig.relay_ctl.recv_from(&mut buf).expect("PROBE(Control) ke relay kontrol");
+        let via_relay = wire::open(&rig.key, Direction::ClientToHost, Socket::Control, &buf[..n]).expect("bertanda kontrol");
+        assert_eq!(via_relay.kind, Kind::Probe);
+        let (n, _) = rig.host_ctl.recv_from(&mut buf).expect("PROBE(Control) ke alamat kontrol langsung");
+        let via_direct = wire::open(&rig.key, Direction::ClientToHost, Socket::Control, &buf[..n]).expect("bertanda kontrol");
+        assert!(via_direct.counter > via_relay.counter, "relay DULU, langsung sesudahnya");
+        // Paket kontrol tidak bisa dibaca sebagai soket video (ruang nonce terpisah).
+        assert!(wire::open(&rig.key, Direction::ClientToHost, Socket::Video, &buf[..n]).is_none());
+
+        rig.make_media_direct(10);
+        rig.runtime.tick(ms(10), &rig.client_video, &rig.client_audio);
+        assert_eq!(rig.runtime.mode(), Mode::Direct);
+        assert!(!rig.runtime.control_is_direct() && rig.handle.direct_addr().is_none(), "ACK kontrol belum ada");
+
+        // PROBE host (bukan ACK) dibalas ACK tetapi TIDAK menandai siap; ACK dari orang asing juga tidak.
+        rig.host_ctl.send_to(&rig.host_tx.make(Kind::Probe), rig.client_ctl).unwrap();
+        rig.pump();
+        // PROBE tambahan dari tick sebelumnya mungkin masih antre di soket host: cari ACK-nya.
+        let mut kinds = Vec::new();
+        while let Ok((n, _)) = rig.host_ctl.recv_from(&mut buf) {
+            kinds.push(wire::open(&rig.key, Direction::ClientToHost, Socket::Control, &buf[..n]).unwrap().kind);
+            if kinds.last() == Some(&Kind::Ack) {
+                break;
+            }
+        }
+        assert!(kinds.contains(&Kind::Ack), "ACK atas PROBE host: {kinds:?}");
+        let stranger = UdpSocket::bind("[::1]:0").unwrap();
+        stranger.send_to(&rig.host_tx.make(Kind::Ack), rig.client_ctl).unwrap();
+        rig.pump();
+        rig.runtime.tick(ms(20), &rig.client_video, &rig.client_audio);
+        assert!(!rig.runtime.control_is_direct(), "hanya ACK dari alamat kontrol host yang menghitung");
+
+        rig.host_ack();
+        rig.pump();
+        let actions = rig.runtime.tick(ms(30), &rig.client_video, &rig.client_audio);
+        assert!(actions.contains(&Action::ControlDirect), "{actions:?}");
+        assert!(rig.runtime.control_is_direct());
+        let direct = rig.handle.direct_addr().expect("ENet kini mengirim ke alamat langsung");
+        assert!(same_endpoint(direct, rig.host_ctl.local_addr().unwrap()));
+        // Tiga PING(Control) bertanda tiba di alamat langsung (satu di tick perpindahan).
+        let mut kinds = Vec::new();
+        rig.host_ctl.set_read_timeout(Some(ms(100))).unwrap();
+        while let Ok((n, _)) = rig.host_ctl.recv_from(&mut buf) {
+            kinds.push(wire::open(&rig.key, Direction::ClientToHost, Socket::Control, &buf[..n]).unwrap().kind);
+        }
+        assert!(kinds.contains(&Kind::Ping), "PING kontrol bertanda: {kinds:?}");
+    }
+
+    #[test]
+    fn direct_control_sends_a_signed_ping_to_the_relay_address_too() {
+        let Some(mut rig) = control_rig(None) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        rig.make_media_direct(10);
+        rig.host_ack();
+        rig.pump();
+        rig.runtime.tick(ms(30), &rig.client_video, &rig.client_audio);
+        assert!(rig.runtime.control_is_direct());
+        let mut buf = [0u8; 2048];
+        rig.relay_ctl.set_read_timeout(Some(ms(100))).unwrap();
+        let mut kinds = Vec::new();
+        while let Ok((n, _)) = rig.relay_ctl.recv_from(&mut buf) {
+            kinds.push(wire::open(&rig.key, Direction::ClientToHost, Socket::Control, &buf[..n]).unwrap().kind);
+        }
+        assert!(kinds.contains(&Kind::Ping), "PING(Control) bertanda harus tiba di relay saat kontrol pindah langsung: {kinds:?}");
+    }
+
+    #[test]
+    fn leaving_direct_clears_the_control_path_at_once() {
+        let Some(mut rig) = control_rig(None) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        rig.make_media_direct(10);
+        rig.host_ack();
+        rig.pump();
+        rig.runtime.tick(ms(30), &rig.client_video, &rig.client_audio);
+        assert!(rig.handle.direct_addr().is_some());
+        let actions = rig.runtime.toggle(ms(40));
+        assert!(actions.contains(&Action::ControlRelay("video/audio kembali ke relay")), "{actions:?}");
+        assert!(rig.handle.direct_addr().is_none(), "kembali ke relay seketika, tanpa menunggu tick");
+        assert!(!rig.runtime.control_is_direct());
+    }
+
+    #[test]
+    fn silent_direct_control_address_makes_the_runtime_fall_back_after_1200ms() {
+        let Some(mut rig) = control_rig(None) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        rig.make_media_direct(10);
+        rig.host_ack();
+        rig.pump();
+        rig.runtime.tick(ms(30), &rig.client_video, &rig.client_audio);
+        assert!(rig.runtime.control_is_direct());
+        std::thread::sleep(ms(1300));
+        rig.runtime.audio_media_for_test(ms(1330));
+        let actions = rig.runtime.tick(ms(1330), &rig.client_video, &rig.client_audio);
+        assert!(actions.contains(&Action::ControlRelay("kontrol langsung tidak menjawab")), "{actions:?}");
+        assert!(rig.handle.direct_addr().is_none() && !rig.runtime.control_is_direct());
+        assert_eq!(rig.runtime.mode(), Mode::Direct, "video/audio tidak ikut mundur");
+    }
+
+    #[test]
+    fn datagrams_from_the_direct_address_keep_control_alive() {
+        let Some(mut rig) = control_rig(None) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        rig.make_media_direct(10);
+        rig.host_ack();
+        rig.pump();
+        rig.runtime.tick(ms(30), &rig.client_video, &rig.client_audio);
+        for round in 0..4 {
+            std::thread::sleep(ms(500));
+            rig.host_ack(); // ACK sah dari alamat langsung dihitung sebagai tanda hidup (juga ACK ENet lewat PathSocket)
+            rig.pump();
+            rig.runtime.audio_media_for_test(ms(40 + 500 * round));
+            let actions = rig.runtime.tick(ms(40 + 500 * round), &rig.client_video, &rig.client_audio);
+            assert!(!actions.iter().any(|a| matches!(a, Action::ControlRelay(_))), "putaran {round}: {actions:?}");
+        }
+        assert!(rig.runtime.control_is_direct());
+    }
+
+    #[test]
+    fn test_drop_gate_closes_after_the_delay_and_discards_direct_control_packets() {
+        let Some(mut rig) = control_rig(Some(ms(100))) else { return };
+        rig.runtime.tick(ms(0), &rig.client_video, &rig.client_audio);
+        rig.make_media_direct(10);
+        rig.host_ack();
+        rig.pump();
+        rig.runtime.tick(ms(20), &rig.client_video, &rig.client_audio); // SwitchedToDirect: first_direct = 20 ms
+        assert!(rig.runtime.control_is_direct());
+        assert!(!rig.runtime.control.as_ref().unwrap().gate.load(Ordering::Relaxed));
+        rig.runtime.audio_media_for_test(ms(200));
+        rig.runtime.tick(ms(200), &rig.client_video, &rig.client_audio);
+        assert!(rig.runtime.control.as_ref().unwrap().gate.load(Ordering::Relaxed), "pintu uji tertutup sesudah 100 ms langsung");
+        // ACK dari alamat langsung sekarang dibuang: tidak dibalas/dihitung.
+        let handled = rig.handle.stats().handled;
+        rig.host_ack();
+        rig.pump();
+        assert_eq!(rig.handle.stats().handled, handled + 1, "paket p2p tetap tidak bocor ke ENet");
     }
 }

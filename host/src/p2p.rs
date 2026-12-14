@@ -9,6 +9,14 @@
 //! tiap PROBE sah. PING BERTANDA yang sah dari alamat mana pun memindahkan tujuan video/audio ke alamat itu; ping polos
 //! dari alamat IPv6 asli diabaikan dalam sesi p2p (hanya relay IPv4 yang boleh memakai ping polos), kecuali dari alamat soket
 //! client sendiri (relay yang sendiri IPv6).
+//!
+//! # Kontrol langsung (tahap 2)
+//! Bila KEDUA sisi menawarkan `c=` (host: soket kontrol dual-stack berhasil dibuka), kanal kontrol ENet ikut bisa lewat jalur
+//! langsung. Soket kontrol dibungkus `PathSocket` (crate common): ENet selalu melihat client pada alamat relay (alamat virtual
+//! V), `PathSocket` yang menerjemahkan. Host memutuskan tujuan kirim murni berdasar waktu: PING(Control) bertanda yang sah dari
+//! alamat IPv6 asli X memberi jendela 1500 ms (`CONTROL_DIRECT_TTL`) tempat tujuan = X; tanpa PING baru tujuan kembali ke V.
+//! PROBE(Control) dibalas ACK dan, paling sering tiap 3 dtk, memicu semburan PROBE (video, audio, kontrol) ke kandidat client
+//! dari ANNOUNCE; PROBE tidak pernah mengubah tujuan. Fungsi murni: `on_control_datagram_at`; hook demux: `control_demux`.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +35,8 @@ pub const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 pub const PROBE_DURATION: Duration = Duration::from_secs(5);
 /// Jarak minimal antar semburan ulang yang dipicu PROBE client (per sesi).
 pub const REBURST_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Jendela tujuan kirim kontrol langsung setelah satu PING(Control) bertanda yang sah.
+pub const CONTROL_DIRECT_TTL: Duration = Duration::from_millis(1500);
 /// Tujuan untuk deteksi alamat sendiri: UDP `connect` tidak mengirim paket, hanya memilih alamat sumber.
 const DETECT_TARGET: &str = "[2001:4860:4860::8888]:80";
 
@@ -38,6 +48,9 @@ pub struct P2pSession {
     pub audio_rx: Receiver,
     pub video_tx: Sender,
     pub audio_tx: Sender,
+    /// Kontrol langsung: penerima (dari client) dan pengirim (ke client) dengan ruang nonce/penghitung sendiri.
+    pub control_rx: Receiver,
+    pub control_tx: Sender,
     /// Kapan semburan PROBE terakhir dimulai atau diminta ulang (semburan awal ANNOUNCE dihitung sejak sesi dibuat).
     last_burst: Instant,
     /// Ada thread semburan yang masih berjalan (mencegah semburan menumpuk).
@@ -54,8 +67,16 @@ impl P2pSession {
             video_rx: Receiver::new(key.clone(), Direction::ClientToHost, Socket::Video),
             audio_rx: Receiver::new(key.clone(), Direction::ClientToHost, Socket::Audio),
             video_tx: Sender::new(key.clone(), Direction::HostToClient, Socket::Video),
-            audio_tx: Sender::new(key, Direction::HostToClient, Socket::Audio),
+            audio_tx: Sender::new(key.clone(), Direction::HostToClient, Socket::Audio),
+            control_rx: Receiver::new(key.clone(), Direction::ClientToHost, Socket::Control),
+            control_tx: Sender::new(key, Direction::HostToClient, Socket::Control),
         }
+    }
+
+    /// Client menawarkan `c=` (kandidat kontrol). Host-nya sendiri menawarkan kontrol bila `P2pHost::control` ada; hook demux
+    /// hanya dipasang dalam keadaan itu, jadi tanpa salah satunya kontrol tetap lewat relay seperti dulu.
+    pub fn control_enabled(&self) -> bool {
+        self.client.control.is_some()
     }
 }
 
@@ -65,6 +86,8 @@ pub struct P2pHost {
     pub address_override: Option<Ipv6Addr>,
     pub video: UdpSocket,
     pub audio: UdpSocket,
+    /// Salinan soket kontrol dual-stack (untuk PROBE kontrol dan ACK). `None` = kontrol tidak ditawarkan (tetap relay).
+    pub control: Option<UdpSocket>,
 }
 
 /// Buat soket UDP dual-stack (`[::]`, `IPV6_V6ONLY=false`): satu soket melayani relay IPv4 (alamat IPv4-mapped) dan IPv6 langsung.
@@ -99,6 +122,29 @@ pub fn is_direct(address: &SocketAddr) -> bool {
     matches!(address, SocketAddr::V6(_)) && !is_mapped_v4(address)
 }
 
+/// Sumber datagram untuk log: `relay <alamat>` (IPv4/IPv4-mapped, lewat VPS) atau `jalur langsung <alamat>` (IPv6 asli).
+pub(crate) fn source_label(from: SocketAddr) -> String {
+    let normalized = normalize_addr(from);
+    format!("{} {normalized}", if is_direct(&normalized) { "jalur langsung" } else { "relay" })
+}
+
+/// Penanda PROBE yang tiba lewat jalur langsung, untuk log: hanya alamat yang berbeda dari yang terakhir dicatat yang
+/// dilaporkan, supaya PROBE tiap 200 ms tidak membanjiri log. Satu per soket (video, audio, kontrol).
+#[derive(Debug, Default)]
+pub(crate) struct DirectProbeLog(Option<SocketAddr>);
+
+impl DirectProbeLog {
+    /// `true` bila PROBE dari `from` datang lewat jalur langsung dan alamatnya belum dicatat.
+    pub(crate) fn first_from(&mut self, from: SocketAddr) -> bool {
+        let normalized = normalize_addr(from);
+        if !is_direct(&normalized) || self.0 == Some(normalized) {
+            return false;
+        }
+        self.0 = Some(normalized);
+        true
+    }
+}
+
 /// Hasil memproses satu datagram di soket ping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Handled {
@@ -117,6 +163,7 @@ fn destination(session: &mut StreamSession, which: Socket) -> &mut Option<Socket
     match which {
         Socket::Video => &mut session.video_client,
         Socket::Audio => &mut session.audio_client,
+        Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
     }
 }
 
@@ -146,6 +193,7 @@ pub(crate) fn on_datagram_at(session: &mut StreamSession, which: Socket, datagra
         let (receiver, sender) = match which {
             Socket::Video => (&mut p2p.video_rx, &mut p2p.video_tx),
             Socket::Audio => (&mut p2p.audio_rx, &mut p2p.audio_tx),
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         };
         match receiver.classify(datagram) {
             Class::P2p(packet) => {
@@ -174,6 +222,7 @@ pub(crate) fn on_datagram_at(session: &mut StreamSession, which: Socket, datagra
         let own = match which {
             Socket::Video => p2p.client.video,
             Socket::Audio => p2p.client.audio,
+            Socket::Control => unreachable!("soket kontrol ditangani PathSocket, bukan soket media"),
         };
         if is_direct(&from) && !(from.ip() == IpAddr::V6(*own.ip()) && from.port() == own.port()) {
             return Handled::Nothing;
@@ -183,6 +232,86 @@ pub(crate) fn on_datagram_at(session: &mut StreamSession, which: Socket, datagra
         return moved(session);
     }
     Handled::Nothing
+}
+
+/// Hasil memproses satu datagram p2p di soket kontrol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlHandled {
+    /// Bukan paket p2p kontrol (tag tidak sah, sesi tanpa kontrol langsung): serahkan ke ENet.
+    NotP2p,
+    /// Paket p2p kontrol sudah ditangani/dibuang (ulangan, ACK, PING dari relay): jangan teruskan ke ENet.
+    Nothing,
+    /// Kirim ACK kembali ke pengirim.
+    Reply([u8; PROBE_LEN]),
+    /// Seperti `Reply`, dan pemanggil WAJIB memanggil `spawn_probes(host, launch_id)`.
+    ReplyAndProbe { ack: [u8; PROBE_LEN], launch_id: u32 },
+    /// PING(Control) bertanda yang sah dari alamat IPv6 asli: tujuan kirim kontrol = `from` selama `CONTROL_DIRECT_TTL`.
+    Direct,
+}
+
+/// Satu datagram sepanjang PROBE_LEN di soket kontrol. Tidak ada keadaan yang berubah kecuali anti-ulang dan pembatas semburan;
+/// tujuan kirim ENet hanya diubah pemanggil untuk `Direct`.
+pub(crate) fn on_control_datagram_at(session: &mut StreamSession, datagram: &[u8], from: SocketAddr, now: Instant) -> ControlHandled {
+    let launch_id = session.launch_id;
+    let Some(p2p) = session.p2p.as_mut().filter(|p| p.control_enabled()) else { return ControlHandled::NotP2p };
+    match p2p.control_rx.classify(datagram) {
+        Class::Media => ControlHandled::NotP2p,
+        Class::Replay => ControlHandled::Nothing,
+        Class::P2p(packet) => match packet.kind {
+            Kind::Probe => {
+                let ack = p2p.control_tx.make(Kind::Ack);
+                // Sama dengan video/audio: PROBE sah dari sumber mana pun (mis. relay) membuka lagi lubang ke kandidat ANNOUNCE.
+                if now.saturating_duration_since(p2p.last_burst) >= REBURST_MIN_INTERVAL && !p2p.burst_running.load(Ordering::SeqCst) {
+                    p2p.last_burst = now;
+                    ControlHandled::ReplyAndProbe { ack, launch_id }
+                } else {
+                    ControlHandled::Reply(ack)
+                }
+            }
+            Kind::Ack => ControlHandled::Nothing,
+            // Hanya alamat IPv6 asli yang berarti "langsung"; PING bertanda dari relay tidak menggeser apa pun.
+            Kind::Ping if is_direct(&normalize_addr(from)) => ControlHandled::Direct,
+            Kind::Ping => ControlHandled::Nothing,
+        },
+    }
+}
+
+/// Hook demux untuk `PathSocket` kontrol (berjalan di thread ENet; kunci sesi tidak dipegang saat membalas/memicu semburan).
+pub(crate) fn control_demux(host: Arc<Host>, reply: UdpSocket, handle: Arc<std::sync::OnceLock<cgi_stream_common::path_socket::PathHandle>>) -> cgi_stream_common::path_socket::Demux {
+    let mut direct_probes = DirectProbeLog::default();
+    Box::new(move |source, datagram| {
+        let outcome = {
+            let mut stream = host.stream.lock().unwrap();
+            match stream.as_mut() {
+                Some(session) => on_control_datagram_at(session, datagram, source, Instant::now()),
+                None => return false,
+            }
+        };
+        match outcome {
+            ControlHandled::NotP2p => false,
+            ControlHandled::Nothing => true,
+            ControlHandled::Reply(ack) => {
+                let _ = reply.send_to(&ack, to_wire(source));
+                if direct_probes.first_from(source) {
+                    host.log(|| format!("p2p: PROBE tiba di kontrol dari {} (arah client -> host tembus)", source_label(source)));
+                }
+                true
+            }
+            ControlHandled::ReplyAndProbe { ack, launch_id } => {
+                let _ = reply.send_to(&ack, to_wire(source));
+                direct_probes.first_from(source);
+                host.log(|| format!("p2p: PROBE sah di kontrol dari {}, semburan PROBE ke kandidat client dimulai lagi", source_label(source)));
+                spawn_probes(host.clone(), launch_id);
+                true
+            }
+            ControlHandled::Direct => {
+                if let Some(handle) = handle.get() {
+                    handle.set_direct(source, CONTROL_DIRECT_TTL);
+                }
+                true
+            }
+        }
+    })
 }
 
 /// Kirim PROBE ke client dari soket video dan audio: tiap 200 ms selama 5 detik, berhenti bila sesi berganti/berakhir.
@@ -215,13 +344,20 @@ pub(crate) fn spawn_probes(host: Arc<Host>, launch_id: u32) {
             let probes = {
                 let mut stream = host.stream.lock().unwrap();
                 match stream.as_mut().filter(|s| s.launch_id == launch_id).and_then(|s| s.p2p.as_mut()) {
-                    Some(session) => (session.client, session.video_tx.make(Kind::Probe), session.audio_tx.make(Kind::Probe)),
+                    Some(session) => {
+                        let control = if session.control_enabled() { Some(session.control_tx.make(Kind::Probe)) } else { None };
+                        (session.client, session.video_tx.make(Kind::Probe), session.audio_tx.make(Kind::Probe), control)
+                    }
                     None => return,
                 }
             };
-            let (client, video, audio) = probes;
+            let (client, video, audio, control) = probes;
             let _ = p2p.video.send_to(&video, SocketAddr::V6(client.video));
             let _ = p2p.audio.send_to(&audio, SocketAddr::V6(client.audio));
+            // Kontrol: hanya ke kandidat `c=` dari ANNOUNCE, dan hanya bila host menawarkan kontrol langsung.
+            if let (Some(packet), Some(target), Some(socket)) = (control, client.control, p2p.control.as_ref()) {
+                let _ = socket.send_to(&packet, SocketAddr::V6(target));
+            }
         }
         host.log(|| "p2p: PROBE selesai dikirim".into());
     });
@@ -440,6 +576,108 @@ mod tests {
         assert_eq!(s.video_client, None);
     }
 
+    fn control_candidate() -> Candidate {
+        Candidate::parse("v=[2001:db8::2]:5000;a=[2001:db8::2]:5002;c=[2001:db8::2]:5004").unwrap()
+    }
+
+    fn control_session() -> StreamSession {
+        let mut s = session(false);
+        s.p2p = Some(P2pSession::new(&RIKEY, control_candidate()));
+        s
+    }
+
+    fn control_sender() -> ClientSender {
+        client_sender(Socket::Control)
+    }
+
+    const DIRECT: &str = "[2001:db8::2]:5004";
+    const RELAY: &str = "[::ffff:198.51.100.7]:6000";
+
+    #[test]
+    fn control_probe_gets_an_ack_the_client_can_open_and_never_moves_anything() {
+        let mut s = control_session();
+        let mut client = control_sender();
+        let probe = client.make(Kind::Probe);
+        let ControlHandled::Reply(ack) = on_control_datagram_at(&mut s, &probe, addr(DIRECT), Instant::now()) else { panic!("PROBE(Control) harus dibalas ACK") };
+        let key = P2pKey::derive(&RIKEY);
+        assert_eq!(cgi_stream_proto::p2p::open(&key, Direction::HostToClient, Socket::Control, &ack), Some(Packet { kind: Kind::Ack, counter: 1 }));
+        // Ruang nonce terpisah: ACK kontrol tidak terbaca sebagai paket video.
+        assert_eq!(cgi_stream_proto::p2p::open(&key, Direction::HostToClient, Socket::Video, &ack), None);
+        // Ulangan dibuang; ACK dari client tidak berarti apa pun.
+        assert_eq!(on_control_datagram_at(&mut s, &probe, addr(DIRECT), Instant::now()), ControlHandled::Nothing);
+        assert_eq!(on_control_datagram_at(&mut s, &client.make(Kind::Ack), addr(DIRECT), Instant::now()), ControlHandled::Nothing);
+        assert_eq!((s.video_client, s.audio_client), (None, None), "PROBE kontrol tidak menyentuh tujuan video/audio");
+    }
+
+    #[test]
+    fn control_ping_from_a_real_ipv6_address_requests_the_direct_window_and_a_relay_ping_does_not() {
+        let mut s = control_session();
+        let mut client = control_sender();
+        assert_eq!(on_control_datagram_at(&mut s, &client.make(Kind::Ping), addr(DIRECT), Instant::now()), ControlHandled::Direct);
+        // Alamat IPv6 lain dengan PING baru yang sah tetap sah (NAT bisa mengganti port); pemanggil memakai alamat sumber.
+        assert_eq!(on_control_datagram_at(&mut s, &client.make(Kind::Ping), addr("[2001:db8::99]:7000"), Instant::now()), ControlHandled::Direct);
+        // Dari relay IPv4 (mapped atau polos): ditangani tetapi tidak membuka jendela langsung.
+        assert_eq!(on_control_datagram_at(&mut s, &client.make(Kind::Ping), addr(RELAY), Instant::now()), ControlHandled::Nothing);
+        assert_eq!(on_control_datagram_at(&mut s, &client.make(Kind::Ping), addr("198.51.100.7:6000"), Instant::now()), ControlHandled::Nothing);
+    }
+
+    #[test]
+    fn control_packets_that_are_replayed_forged_or_aimed_wrong_never_open_the_direct_window() {
+        let mut s = control_session();
+        let now = Instant::now();
+        let mut client = control_sender();
+        let ping = client.make(Kind::Ping);
+        assert_eq!(on_control_datagram_at(&mut s, &ping, addr(DIRECT), now), ControlHandled::Direct);
+        // Ulangan (disalin pengamat, dari alamat mana pun) dibuang anti-ulang dan tidak diteruskan ke ENet.
+        assert_eq!(on_control_datagram_at(&mut s, &ping, addr("[2001:db8::99]:7000"), now), ControlHandled::Nothing);
+        // Kunci salah, arah salah (host->client), dan soket salah (video/audio) = bukan paket kontrol: diserahkan ke ENet (dibuang di sana).
+        let forged = cgi_stream_proto::p2p::seal(&P2pKey::derive(&[9; 16]), Direction::ClientToHost, Socket::Control, Kind::Ping, 50);
+        assert_eq!(on_control_datagram_at(&mut s, &forged, addr(DIRECT), now), ControlHandled::NotP2p);
+        let wrong_dir = cgi_stream_proto::p2p::seal(&P2pKey::derive(&RIKEY), Direction::HostToClient, Socket::Control, Kind::Ping, 51);
+        assert_eq!(on_control_datagram_at(&mut s, &wrong_dir, addr(DIRECT), now), ControlHandled::NotP2p);
+        for other in [Socket::Video, Socket::Audio] {
+            let wrong_socket = client_sender(other).make(Kind::Ping);
+            assert_eq!(on_control_datagram_at(&mut s, &wrong_socket, addr(DIRECT), now), ControlHandled::NotP2p);
+        }
+        // Tanpa tag sah (acak sepanjang PROBE_LEN) = ENet.
+        assert_eq!(on_control_datagram_at(&mut s, &[0xAB; PROBE_LEN], addr(DIRECT), now), ControlHandled::NotP2p);
+        // Paket kontrol tidak diterima oleh jalur video (dan sebaliknya): ping kontrol tidak memindahkan tujuan video.
+        let control_ping = client.make(Kind::Ping);
+        assert_eq!(on_datagram(&mut s, Socket::Video, &control_ping, addr(DIRECT)), Handled::Nothing);
+        assert_eq!(s.video_client, None);
+    }
+
+    #[test]
+    fn control_is_ignored_without_p2p_or_without_the_client_control_candidate() {
+        let probe = control_sender().make(Kind::Probe);
+        let ping = control_sender().make(Kind::Ping);
+        // Tanpa sesi p2p sama sekali.
+        let mut plain = session(false);
+        assert_eq!(on_control_datagram_at(&mut plain, &probe, addr(DIRECT), Instant::now()), ControlHandled::NotP2p);
+        // Sesi p2p tetapi client tidak menawarkan `c=` (kandidat lama): kontrol tetap relay.
+        let mut no_c = session(true);
+        assert!(!no_c.p2p.as_ref().unwrap().control_enabled());
+        assert_eq!(on_control_datagram_at(&mut no_c, &probe, addr(DIRECT), Instant::now()), ControlHandled::NotP2p);
+        assert_eq!(on_control_datagram_at(&mut no_c, &ping, addr(DIRECT), Instant::now()), ControlHandled::NotP2p);
+    }
+
+    #[test]
+    fn control_probe_burst_is_limited_to_one_per_interval_and_shared_with_video_and_audio() {
+        let mut s = control_session();
+        let t0 = s.p2p.as_ref().unwrap().last_burst;
+        let mut client = control_sender();
+        assert!(matches!(on_control_datagram_at(&mut s, &client.make(Kind::Probe), addr(RELAY), t0 + Duration::from_secs(1)), ControlHandled::Reply(_)));
+        let at = t0 + Duration::from_secs(4);
+        assert!(matches!(on_control_datagram_at(&mut s, &client.make(Kind::Probe), addr(RELAY), at), ControlHandled::ReplyAndProbe { launch_id: 1, .. }));
+        assert!(matches!(on_control_datagram_at(&mut s, &client.make(Kind::Probe), addr(RELAY), at + Duration::from_millis(2900)), ControlHandled::Reply(_)));
+        // Pembatas dipakai bersama: PROBE video dalam jendela yang sama tidak memicu lagi.
+        assert!(matches!(on_datagram_at(&mut s, Socket::Video, &client_sender(Socket::Video).make(Kind::Probe), addr(RELAY), at + Duration::from_millis(2900)), Handled::Reply(_)));
+        assert!(matches!(on_control_datagram_at(&mut s, &client.make(Kind::Probe), addr(RELAY), at + Duration::from_secs(3)), ControlHandled::ReplyAndProbe { .. }));
+        // Semburan masih berjalan: tidak menumpuk.
+        s.p2p.as_ref().unwrap().burst_running.store(true, Ordering::SeqCst);
+        assert!(matches!(on_control_datagram_at(&mut s, &client.make(Kind::Probe), addr(RELAY), at + Duration::from_secs(30)), ControlHandled::Reply(_)));
+    }
+
     #[test]
     fn address_helpers() {
         assert_eq!(to_wire(addr("203.0.113.5:4000")), addr("[::ffff:203.0.113.5]:4000"));
@@ -448,6 +686,20 @@ mod tests {
         assert!(is_direct(&addr("[2001:db8::2]:5")));
         assert!(!is_direct(&addr("[::ffff:203.0.113.5]:4000")));
         assert!(!is_direct(&addr("203.0.113.5:4000")));
+    }
+
+    #[test]
+    fn source_label_and_direct_probe_log_tell_relay_from_direct() {
+        assert_eq!(source_label(addr("[::ffff:203.0.113.5]:4000")), "relay 203.0.113.5:4000");
+        assert_eq!(source_label(addr("[2001:db8::2]:5000")), "jalur langsung [2001:db8::2]:5000");
+        let mut log = DirectProbeLog::default();
+        // Relay tidak pernah dicatat sebagai jalur langsung.
+        assert!(!log.first_from(addr("[::ffff:203.0.113.5]:4000")));
+        // Alamat langsung pertama dicatat sekali; PROBE berikut dari alamat sama tidak.
+        assert!(log.first_from(addr("[2001:db8::2]:5000")));
+        assert!(!log.first_from(addr("[2001:db8::2]:5000")));
+        // Alamat lain (sesi baru, port baru) dicatat lagi.
+        assert!(log.first_from(addr("[2001:db8::2]:5004")));
     }
 
     #[test]

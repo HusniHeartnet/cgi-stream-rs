@@ -68,6 +68,8 @@ pub struct HostConfig {
     /// `--p2p-address` (HANYA UNTUK UJI): alamat IPv6 host yang ditawarkan, menimpa deteksi dan mengizinkan alamat
     /// bukan-global seperti `::1`.
     pub p2p_address: Option<std::net::Ipv6Addr>,
+    /// HANYA UNTUK UJI (`--test-no-control-offer`): meniru host tahap 1 (video/audio p2p, tanpa `c=`): kontrol tetap lewat relay.
+    pub test_no_control_offer: bool,
 }
 
 /// Dari mana permintaan datang.
@@ -122,6 +124,8 @@ pub struct Host {
     /// Ukuran layar yang sedang ditangkap (0 = belum diketahui); untuk memetakan mouse absolut.
     pub(crate) desktop_size: Mutex<(u32, u32)>,
     pub(crate) recorded_input: Mutex<Vec<crate::input::Action>>,
+    /// Berapa kali tujuan kirim kanal kontrol pindah ke jalur langsung (untuk uji dan log).
+    pub(crate) control_direct_switches: AtomicU32,
     control_tx: Mutex<Sender<Command>>,
     /// Paket mikrofon dari kanal kontrol ke thread mikrofon (`None` = mikrofon tidak dinyalakan).
     mic_tx: Option<Mutex<Sender<crate::mic::MicMessage>>>,
@@ -143,36 +147,50 @@ fn normalized_ip(ip: std::net::IpAddr) -> String {
     }
 }
 
-/// Soket UDP video dan audio. Tanpa p2p: seperti dulu (alamat `bind`). Dengan p2p: dual-stack `[::]` supaya satu soket
-/// melayani relay IPv4 (alamat IPv4-mapped) dan IPv6 langsung; ditambah salinan soket untuk mengirim PROBE.
-fn open_media_sockets(cfg: &HostConfig, ports: &Ports) -> Result<(UdpSocket, UdpSocket, Option<crate::p2p::P2pHost>), String> {
-    let plain = || -> Result<(UdpSocket, UdpSocket), String> {
+/// Soket UDP video, audio, dan kontrol. Tanpa p2p: seperti dulu (alamat `bind`). Dengan p2p: dual-stack `[::]` supaya satu
+/// soket melayani relay IPv4 (alamat IPv4-mapped) dan IPv6 langsung; ditambah salinan soket untuk mengirim PROBE.
+/// Soket kontrol ikut dual-stack hanya bila p2p aktif; bila itu gagal, kontrol tetap lewat relay (soket polos, tanpa `c=`).
+fn open_media_sockets(cfg: &HostConfig, ports: &Ports) -> Result<(UdpSocket, UdpSocket, UdpSocket, Option<crate::p2p::P2pHost>), String> {
+    let plain = || -> Result<(UdpSocket, UdpSocket, UdpSocket), String> {
         let video = UdpSocket::bind((cfg.bind, ports.video)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.video))?;
         let audio = UdpSocket::bind((cfg.bind, ports.audio)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.audio))?;
-        Ok((video, audio))
+        let control = UdpSocket::bind((cfg.bind, ports.control)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.control))?;
+        Ok((video, audio, control))
     };
     if !cfg.p2p {
-        let (video, audio) = plain()?;
-        return Ok((video, audio, None));
+        let (video, audio, control) = plain()?;
+        return Ok((video, audio, control, None));
     }
     // Soket dual-stack mendengarkan di semua alamat, jadi hanya masuk akal bila host memang dibuka ke jaringan.
     if !cfg.bind.is_unspecified() {
         eprintln!("PERINGATAN: --p2p dimatikan karena --bind {} bukan 0.0.0.0 atau ::", cfg.bind);
-        let (video, audio) = plain()?;
-        return Ok((video, audio, None));
+        let (video, audio, control) = plain()?;
+        return Ok((video, audio, control, None));
     }
     let dual = (|| -> std::io::Result<_> {
         let video = crate::p2p::bind_dual_stack(ports.video)?;
         let audio = crate::p2p::bind_dual_stack(ports.audio)?;
-        let p2p = crate::p2p::P2pHost { address_override: cfg.p2p_address, video: video.try_clone()?, audio: audio.try_clone()? };
+        let p2p = crate::p2p::P2pHost { address_override: cfg.p2p_address, video: video.try_clone()?, audio: audio.try_clone()?, control: None };
         Ok((video, audio, p2p))
     })();
     match dual {
-        Ok((video, audio, p2p)) => Ok((video, audio, Some(p2p))),
+        Ok((video, audio, mut p2p)) => {
+            let control = match crate::p2p::bind_dual_stack(ports.control).and_then(|socket| Ok((socket.try_clone()?, socket))).and_then(|pair| if cfg.test_no_control_offer { Err(std::io::Error::other("uji: host tanpa penawaran kontrol")) } else { Ok(pair) }) {
+                Ok((clone, socket)) => {
+                    p2p.control = Some(clone);
+                    socket
+                }
+                Err(e) => {
+                    eprintln!("PERINGATAN: kontrol langsung dimatikan karena soket IPv6 dual-stack kontrol gagal dibuka ({e})");
+                    UdpSocket::bind((cfg.bind, ports.control)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.control))?
+                }
+            };
+            Ok((video, audio, control, Some(p2p)))
+        }
         Err(e) => {
             eprintln!("PERINGATAN: --p2p dimatikan karena soket IPv6 dual-stack gagal dibuka ({e})");
-            let (video, audio) = plain()?;
-            Ok((video, audio, None))
+            let (video, audio, control) = plain()?;
+            Ok((video, audio, control, None))
         }
     }
 }
@@ -194,8 +212,7 @@ pub fn start(cfg: HostConfig) -> Result<Arc<Host>, String> {
 
     let bind = |port: u16| TcpListener::bind((cfg.bind, port)).map_err(|e| format!("gagal membuka {}:{port}: {e}", cfg.bind));
     let (http, https, rtsp) = (bind(ports.http)?, bind(ports.https)?, bind(ports.rtsp)?);
-    let control = UdpSocket::bind((cfg.bind, ports.control)).map_err(|e| format!("gagal membuka UDP {}:{}: {e}", cfg.bind, ports.control))?;
-    let (video, audio, p2p) = open_media_sockets(&cfg, &ports)?;
+    let (video, audio, control, p2p) = open_media_sockets(&cfg, &ports)?;
     let (control_tx, control_rx) = mpsc::channel();
     let video_caps = crate::video::capabilities();
     let (mic_tx, mic_thread) = match cfg.mic.clone() {
@@ -218,6 +235,7 @@ pub fn start(cfg: HostConfig) -> Result<Arc<Host>, String> {
         video_requests: Mutex::new(Vec::new()),
         desktop_size: Mutex::new((0, 0)),
         recorded_input: Mutex::new(Vec::new()),
+        control_direct_switches: AtomicU32::new(0),
         control_tx: Mutex::new(control_tx),
         mic_tx,
         p2p,
@@ -278,6 +296,11 @@ impl Host {
         self.stream.lock().unwrap().as_ref().map(StreamSession::snapshot)
     }
 
+    /// Jumlah perpindahan tujuan kirim kontrol relay -> langsung sejak host mulai.
+    pub fn control_direct_switches(&self) -> u32 {
+        self.control_direct_switches.load(Ordering::SeqCst)
+    }
+
     /// Tindakan input yang tercatat sejak panggilan terakhir (hanya terisi dengan `test_record_input`).
     pub fn take_recorded_input(&self) -> Vec<crate::input::Action> {
         std::mem::take(&mut *self.recorded_input.lock().unwrap())
@@ -295,7 +318,9 @@ impl Host {
         let p2p = self.p2p.as_ref()?;
         let ip = p2p.address_override.or_else(crate::p2p::detect_global_ipv6)?;
         let at = |port| std::net::SocketAddrV6::new(ip, port, 0, 0);
-        Some(cgi_stream_proto::p2p::Candidate { video: at(self.ports.video), audio: at(self.ports.audio) })
+        // `c=` hanya bila soket kontrol dual-stack berhasil dibuka; tanpa itu kontrol tetap lewat relay.
+        let control = p2p.control.as_ref().map(|_| at(self.ports.control));
+        Some(cgi_stream_proto::p2p::Candidate { video: at(self.ports.video), audio: at(self.ports.audio), control })
     }
 
     /// Alamat tujuan seperti yang harus ditulis di soket video/audio: dengan p2p soketnya dual-stack, jadi IPv4 (relay)

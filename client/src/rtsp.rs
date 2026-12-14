@@ -268,7 +268,14 @@ pub fn handshake_with(host: &str, session_url: &str, key: [u8; 16], p2p: Option<
     let ping_payload: [u8; 16] = ping_text.as_bytes().try_into().map_err(|_| "X-SS-Ping-Payload bukan 16 karakter")?;
     let connect_data = control.header("X-SS-Connect-Data").and_then(|v| v.parse::<u32>().ok()).ok_or("host tidak memberi X-SS-Connect-Data")?;
     let agreed = match (p2p, offer.p2p) {
-        (Some(local), Some(theirs)) if crate::p2p::host_usable(&theirs, local.test_mode) => Some((local.candidate, theirs)),
+        (Some(local), Some(theirs)) if crate::p2p::host_usable(&theirs, local.test_mode) => {
+            // Kandidat kontrol kita (`c=`) hanya dikirim bila host juga menawarkan miliknya: kalau tidak, kontrol tetap di relay.
+            let mut mine = local.candidate;
+            if theirs.control.is_none() {
+                mine.control = None;
+            }
+            Some((mine, theirs))
+        }
         _ => None,
     };
     let negotiated = Negotiated {

@@ -66,6 +66,7 @@ fn rig_custom(test_rumble: bool, mic: Option<cgi_stream_host::mic::MicTarget>, d
             mic: mic.clone(),
             p2p: false,
             p2p_address: None,
+            test_no_control_offer: false,
         };
         if let Ok(host) = host_http::start(cfg) {
             return Rig { host, addr: HostAddr { host: "127.0.0.1".into(), http_port: base }, state, data };

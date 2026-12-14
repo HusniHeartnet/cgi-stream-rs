@@ -280,6 +280,7 @@ fn main() {
                 test_rumble: flag(&args, "--test-rumble"),
                 mic: option(&args, "--mic").map(|text| cgi_stream_host::mic::MicTarget::parse(&text).unwrap_or_else(|e| fail(&e))),
                 p2p: flag(&args, "--p2p"),
+                test_no_control_offer: flag(&args, "--test-no-control-offer"),
                 p2p_address: option(&args, "--p2p-address").map(|text| text.parse().unwrap_or_else(|_| fail(&format!("--p2p-address bukan alamat IPv6: {text}")))),
             };
             let host = nvhttp::start(cfg).unwrap_or_else(|e| fail(&e));

@@ -141,15 +141,18 @@ fn announce(host: &Arc<Host>, launch_id: u32, request: &Request) -> Response {
         let p2p = client_p2p(host, &attributes).map(|client| crate::p2p::P2pSession::new(&launch.key, client));
         StreamSession { launch_id, key: launch.key, key_id: launch.key_id, connect_data: launch.connect_data, ping_payload: launch.ping_payload.clone(), video_client: None, audio_client: None, client_name: launch.client_name.clone(), config, peer: None, out_seq: 0, messages: Default::default(), p2p }
     };
-    let p2p_agreed = session.p2p.is_some();
+    let p2p_client = session.p2p.as_ref().map(|p| p.client);
     host.log(|| {
         let c = &session.config;
         format!("sesi stream untuk \"{}\": {}x{}@{} {} kbps, codec {}, paket {} byte", session.client_name, c.width, c.height, c.fps, c.bitrate_kbps, c.video_format, c.packet_size)
     });
     // Sesi lama (bila ada) tergantikan; thread kontrol memutus peer-nya karena tidak lagi cocok dengan sesi aktif.
     *host.stream.lock().unwrap() = Some(session);
-    if p2p_agreed {
-        host.log(|| "p2p: disepakati, PROBE dikirim ke client".into());
+    if let Some(client) = p2p_client {
+        host.log(|| {
+            let control = client.control.map_or_else(|| "-".to_string(), |c| c.to_string());
+            format!("p2p: disepakati, PROBE dikirim ke client (video {}, audio {}, kontrol {control})", client.video, client.audio)
+        });
         crate::p2p::spawn_probes(host.clone(), launch_id);
     }
     Response::new(200, "OK", cseq)

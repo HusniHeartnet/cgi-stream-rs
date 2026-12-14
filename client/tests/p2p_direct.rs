@@ -48,6 +48,7 @@ fn rig(p2p: bool) -> Option<Rig> {
             mic: None,
             p2p,
             p2p_address: Some("::1".parse().unwrap()),
+            test_no_control_offer: false,
         };
         if let Ok(host) = host_http::start(cfg) {
             return Some(Rig { host, addr: HostAddr { host: "::1".into(), http_port: base }, state, data });

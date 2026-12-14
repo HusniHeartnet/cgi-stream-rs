@@ -4,11 +4,16 @@
 //! mengirim permintaan IDR lalu START_B, kemudian ping tiap 100 ms. Semua pesan terenkripsi bila host menyalakan
 //! enkripsi kontrol (selalu, untuk host CGI).
 
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cgi_stream_common::path_socket::{Demux, PathHandle, PathSocket};
 use cgi_stream_common::secure::{open, seal};
 use cgi_stream_proto::control::{packet_type, Origin};
+use cgi_stream_proto::p2p::normalize_addr;
 use rusty_enet as enet;
 
 /// Moonlight membuka 0x30 kanal ENet (`CTRL_CHANNEL_COUNT`).
@@ -27,19 +32,97 @@ pub enum ControlEvent {
     Message(u16),
 }
 
+/// Bahan untuk kanal kontrol yang bisa berpindah jalur relay <-> langsung (P2P tahap 2; hanya bila p2p disepakati dan host
+/// menawarkan kandidat kontrol). Dibuat oleh `p2p::Runtime::enable_control`.
+pub struct ControlAttach {
+    /// Soket UDP kontrol dual-stack (port lokalnya sudah diumumkan di ANNOUNCE).
+    pub udp: UdpSocket,
+    /// Penyaring paket p2p (PROBE/ACK/PING kontrol) yang dipasang di `PathSocket`.
+    pub demux: Demux,
+    /// Uji (`--test-p2p-drop-direct`): bila menyala, datagram ENet yang datang lewat alamat langsung dibuang.
+    pub gate: Arc<AtomicBool>,
+}
+
+/// `PathSocket` + pintu uji pembuang datagram dari alamat langsung.
+struct GatedPath {
+    inner: PathSocket,
+    gate: Arc<AtomicBool>,
+}
+
+/// Soket ENet: biasa (cara lama, persis seperti sebelum p2p) atau yang bisa berpindah jalur.
+enum Wire {
+    Plain(UdpSocket),
+    Path(GatedPath),
+}
+
+impl enet::Socket for Wire {
+    type Address = SocketAddr;
+    type Error = io::Error;
+
+    fn init(&mut self, options: enet::SocketOptions) -> io::Result<()> {
+        match self {
+            Wire::Plain(socket) => enet::Socket::init(socket, options),
+            Wire::Path(path) => enet::Socket::init(&mut path.inner, options),
+        }
+    }
+
+    fn send(&mut self, address: SocketAddr, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Wire::Plain(socket) => enet::Socket::send(socket, address, buffer),
+            Wire::Path(path) => enet::Socket::send(&mut path.inner, address, buffer),
+        }
+    }
+
+    fn receive(&mut self, buffer: &mut [u8; enet::MTU_MAX]) -> io::Result<Option<(SocketAddr, enet::PacketReceived)>> {
+        match self {
+            Wire::Plain(socket) => enet::Socket::receive(socket, buffer),
+            Wire::Path(path) => {
+                let handle = path.inner.handle();
+                loop {
+                    let gated = path.gate.load(Ordering::Relaxed);
+                    let before = if gated { handle.stats().recv_direct } else { 0 };
+                    let received = enet::Socket::receive(&mut path.inner, buffer)?;
+                    // Uji: yang tiba lewat alamat langsung dibuang (PathSocket menyajikannya seperti dari relay, jadi dikenali
+                    // dari penghitungnya).
+                    if received.is_some() && gated && handle.stats().recv_direct > before {
+                        continue;
+                    }
+                    return Ok(received);
+                }
+            }
+        }
+    }
+}
+
 pub struct ControlLink {
-    enet: enet::Host<UdpSocket>,
+    enet: enet::Host<Wire>,
     peer: enet::PeerID,
     key: [u8; 16],
     seq: u32,
+    path: Option<PathHandle>,
 }
 
 impl ControlLink {
     /// Sambung ke kanal kontrol dan kirim pembuka (IDR + START_B).
     pub fn connect(address: SocketAddr, connect_data: u32, key: [u8; 16], timeout: Duration) -> Result<ControlLink, String> {
-        let bind = if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-        let socket = UdpSocket::bind(bind).map_err(|e| format!("soket kontrol: {e}"))?;
-        let mut enet = enet::Host::new(socket, enet::HostSettings { peer_limit: 1, ..Default::default() }).map_err(|_| "ENet gagal dimulai".to_string())?;
+        ControlLink::connect_with(address, connect_data, key, timeout, None)
+    }
+
+    /// Seperti `connect`. Dengan `attach`, ENet berjalan di atas `PathSocket`: ENet menyambung SATU kali ke `address` (alamat
+    /// relay) dan tidak pernah tahu bila datagramnya berpindah ke alamat langsung (lihat `cgi_stream_common::path_socket`).
+    pub fn connect_with(address: SocketAddr, connect_data: u32, key: [u8; 16], timeout: Duration, attach: Option<ControlAttach>) -> Result<ControlLink, String> {
+        let (wire, path, address) = match attach {
+            None => {
+                let bind = if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                (Wire::Plain(UdpSocket::bind(bind).map_err(|e| format!("soket kontrol: {e}"))?), None, address)
+            }
+            Some(attach) => {
+                let address = normalize_addr(address);
+                let (socket, handle) = PathSocket::new(attach.udp, Some(address), Some(attach.demux)).map_err(|e| format!("soket kontrol: {e}"))?;
+                (Wire::Path(GatedPath { inner: socket, gate: attach.gate }), Some(handle), address)
+            }
+        };
+        let mut enet = enet::Host::new(wire, enet::HostSettings { peer_limit: 1, ..Default::default() }).map_err(|_| "ENet gagal dimulai".to_string())?;
         let peer = enet.connect(address, CHANNELS, connect_data).map_err(|_| "ENet tidak bisa menyambung".to_string())?.id();
         let deadline = Instant::now() + timeout;
         loop {
@@ -55,10 +138,21 @@ impl ControlLink {
                 return Err(format!("kanal kontrol {address} tidak tersambung dalam {} detik", timeout.as_secs()));
             }
         }
-        let mut link = ControlLink { enet, peer, key, seq: 0 };
+        let mut link = ControlLink { enet, peer, key, seq: 0, path };
         link.send(packet_type::REQUEST_IDR_FRAME, &[0, 0], CHANNEL_GENERIC, true);
         link.send(packet_type::START_B, &[0], CHANNEL_GENERIC, true);
         Ok(link)
+    }
+
+    /// Pegangan jalur kontrol (hanya bila disambung dengan `attach`).
+    pub fn path_handle(&self) -> Option<PathHandle> {
+        self.path.clone()
+    }
+
+    /// Ping tingkat ENet (diakui host): selama kontrol lewat jalur langsung, ACK-nya bukti bahwa jalur itu hidup dua arah
+    /// (ping 100 ms kita tidak diakui, jadi tanpa ini host yang diam tidak pernah menjawab).
+    pub fn keepalive(&mut self) {
+        self.enet.peer_mut(self.peer).ping();
     }
 
     fn send(&mut self, kind: u16, payload: &[u8], channel: u8, reliable: bool) {

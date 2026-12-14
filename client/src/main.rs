@@ -32,8 +32,8 @@ M mode mouse, D kecilkan, V tempel teks, K tangkap tombol sistem, S statistik (-
 --microphone: kirim suara mikrofon ke PC cloud yang punya keluaran mikrofon (--microphone-muted = mulai bisu); Ctrl+Alt+Shift+B bisu/nyala.
 --persist: jendela tetap sama saat koneksi putus (sambung ulang otomatis) dan saat ganti kualitas (baris stdin
 `quality --bitrate N --fps N --resolution WxH --video-codec C`), supaya Window Capture (TikTok LIVE, OBS) tidak hilang.
---p2p: coba jalur langsung IPv6 untuk video dan audio bila host menawarkannya dan perangkat punya IPv6 global (kontrol tetap lewat
-relay; gagal = tetap relay). --p2p-address ADDR, --test-p2p-drop-direct DETIK, dan --test-p2p-toggle S1,S2,... (menekan
+--p2p: coba jalur langsung IPv6 untuk video dan audio bila host menawarkannya dan perangkat punya IPv6 global (kontrol ikut pindah
+bila host juga menawarkan kandidat kontrol, selain itu tetap lewat relay; gagal = tetap relay). --p2p-address ADDR, --test-p2p-drop-direct DETIK, dan --test-p2p-toggle S1,S2,... (menekan
 Ctrl+Alt+Shift+P otomatis pada detik-detik itu sejak stream mulai) hanya untuk uji. Ctrl+Alt+Shift+P mengganti jalur langsung <-> relay.";
 
 /// Opsi Moonlight yang berdiri sendiri (tanpa nilai).

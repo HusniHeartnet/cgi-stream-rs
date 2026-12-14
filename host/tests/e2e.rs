@@ -45,7 +45,7 @@ fn rig_with(pin_wait: Duration, bind: &str, p2p: bool, p2p_address: Option<std::
     let start = 21000 + (std::process::id() % 2000) as u16 * 10;
     for _ in 0..50 {
         let base = start + NEXT_BASE.fetch_add(30, Ordering::SeqCst);
-        let cfg = HostConfig { bind: bind.parse().unwrap(), base_port: base, name: "PC Uji <1>".into(), state_dir: state.path().to_path_buf(), uniqueid: None, pin_wait, verbose: false, test_drop_video_every: 0, test_drop_video_burst: 1, test_silent_audio: true, test_drop_audio_every: 0, test_record_input: true, test_rumble: false, mic: None, p2p, p2p_address };
+        let cfg = HostConfig { bind: bind.parse().unwrap(), base_port: base, name: "PC Uji <1>".into(), state_dir: state.path().to_path_buf(), uniqueid: None, pin_wait, verbose: false, test_drop_video_every: 0, test_drop_video_burst: 1, test_silent_audio: true, test_drop_audio_every: 0, test_record_input: true, test_rumble: false, mic: None, p2p, p2p_address, test_no_control_offer: false };
         if let Ok(host) = nvhttp::start(cfg) {
             return Rig { host, state, client, _client_dir: client_dir };
         }
@@ -919,4 +919,287 @@ fn p2p_probes_stop_when_the_session_is_replaced() {
     while client_video.recv_from(&mut buffer).is_ok() {}
     client_video.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
     assert!(client_video.recv_from(&mut buffer).is_err(), "PROBE berhenti setelah sesi berakhir");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P2P tahap 2: kanal kontrol ENet ikut pindah ke jalur langsung (kunci kandidat `c=`, `PathSocket`).
+// ---------------------------------------------------------------------------------------------------------
+
+/// Jabat tangan RTSP dengan kandidat client (video/audio/kontrol langsung). Mengembalikan atribut DESCRIBE dan `connect_data`.
+fn rtsp_announce_control(rig: &Rig, extra_sdp: &str) -> (std::collections::HashMap<String, String>, u32) {
+    let url = launch(rig);
+    assert_eq!(rtsp_call(rig, &KEY, 1, "OPTIONS", &url, "").unwrap().status, 200);
+    let describe = rtsp_call(rig, &KEY, 2, "DESCRIBE", &url, "").unwrap();
+    rtsp_call(rig, &KEY, 3, "SETUP", "streamid=video/0/0", "").unwrap();
+    let control = rtsp_call(rig, &KEY, 4, "SETUP", "streamid=control/13/0", "").unwrap();
+    let connect_data: u32 = control.header("X-SS-Connect-Data").unwrap().parse().unwrap();
+    assert_eq!(rtsp_call(rig, &KEY, 5, "ANNOUNCE", "streamid=control/13/0", &(sdp(7) + extra_sdp)).unwrap().status, 200);
+    (sdp_attributes(&describe.payload), connect_data)
+}
+
+struct DirectClient {
+    video: UdpSocket,
+    audio: UdpSocket,
+    control: UdpSocket,
+    control_tx: Sender,
+    control_rx: Receiver,
+}
+
+impl DirectClient {
+    fn new() -> Option<DirectClient> {
+        let sockets = (UdpSocket::bind("[::1]:0").ok()?, UdpSocket::bind("[::1]:0").ok()?, UdpSocket::bind("[::1]:0").ok()?);
+        for s in [&sockets.0, &sockets.1, &sockets.2] {
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        }
+        let key = P2pKey::derive(&KEY);
+        Some(DirectClient { video: sockets.0, audio: sockets.1, control: sockets.2, control_tx: Sender::new(key.clone(), Direction::ClientToHost, Socket::Control), control_rx: Receiver::new(key, Direction::HostToClient, Socket::Control) })
+    }
+
+    fn candidate(&self, with_control: bool) -> Candidate {
+        let text = format!("v={};a={}{}", format_v6(&self.video), format_v6(&self.audio), if with_control { format!(";c={}", format_v6(&self.control)) } else { String::new() });
+        Candidate::parse(&text).unwrap()
+    }
+
+    fn host_control(rig: &Rig) -> SocketAddr {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], rig.host.ports.control))
+    }
+
+    fn send(&mut self, rig: &Rig, kind: Kind) {
+        self.control.send_to(&self.control_tx.make(kind), Self::host_control(rig)).unwrap();
+    }
+
+    /// Kuras soket kontrol langsung: `(paket p2p kontrol yang sah, jumlah datagram lain (= ENet dari host))`.
+    fn drain(&mut self, wait: Duration) -> (Vec<Kind>, usize) {
+        self.control.set_read_timeout(Some(wait)).unwrap();
+        let (mut kinds, mut enet_like) = (Vec::new(), 0);
+        let mut buffer = [0u8; 2048];
+        while let Ok((length, _)) = self.control.recv_from(&mut buffer) {
+            match self.control_rx.classify(&buffer[..length]) {
+                Class::P2p(packet) => kinds.push(packet.kind),
+                Class::Replay => {}
+                Class::Media => enet_like += 1,
+            }
+            self.control.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        }
+        (kinds, enet_like)
+    }
+}
+
+#[test]
+fn describe_offers_a_control_candidate_only_with_p2p() {
+    let plain = paired_rig();
+    let (attrs, _) = rtsp_announce_with(&plain, "");
+    assert!(!attrs.contains_key("x-cgi-p2p"));
+
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let (attrs, _) = rtsp_announce_with(&rig, "");
+    let offered = Candidate::parse(attrs.get("x-cgi-p2p").unwrap()).unwrap();
+    assert_eq!(offered.control.map(|c| c.port()), Some(rig.host.ports.control), "host --p2p menawarkan c= dengan port kontrol");
+    assert_eq!(offered.control.unwrap().ip(), &std::net::Ipv6Addr::LOCALHOST);
+}
+
+#[test]
+fn control_probe_burst_ack_and_signed_ping_move_enet_traffic_to_the_direct_path_and_back() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(mut direct) = DirectClient::new() else { return };
+    let (_, connect_data) = rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(true).to_sdp_line()));
+    assert!(rig.host.stream_snapshot().unwrap().p2p);
+
+    // 1. Host menyemburkan PROBE(Control) ke kandidat `c=` dari ANNOUNCE (dari port kontrol host).
+    let (kinds, _) = direct.drain(Duration::from_millis(800));
+    assert!(kinds.contains(&Kind::Probe), "host harus mengirim PROBE(Control) ke kandidat c=: {kinds:?}");
+
+    // 2. Kontrol ENet tersambung lewat relay (IPv4) seperti biasa.
+    let mut client = ControlClient::connect(&rig, connect_data);
+    assert!(client.wait_connected());
+    client.send(packet_type::START_B, &[0]);
+    assert!(client.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::START_B))));
+
+    // 3. PROBE(Control) dari client dibalas ACK; ENet host tetap hanya ke relay (soket langsung tidak menerima ENet).
+    direct.send(&rig, Kind::Probe);
+    let (kinds, enet_like) = direct.drain(Duration::from_millis(500));
+    assert!(kinds.contains(&Kind::Ack), "PROBE(Control) harus dibalas ACK: {kinds:?}");
+    assert_eq!(enet_like, 0, "PROBE tidak pernah mengubah tujuan kirim");
+    client.send(packet_type::PERIODIC_PING, &[0; 8]);
+    client.pump(Duration::from_millis(300), |_| false);
+    assert_eq!(direct.drain(Duration::from_millis(200)).1, 0);
+
+    // 4. PING(Control) bertanda dari alamat langsung: ENet host (ACK, ping) kini dikirim ke alamat langsung.
+    direct.send(&rig, Kind::Ping);
+    std::thread::sleep(Duration::from_millis(100));
+    client.send(packet_type::PERIODIC_PING, &[0; 8]);
+    client.pump(Duration::from_millis(300), |_| false);
+    let (_, enet_like) = direct.drain(Duration::from_millis(300));
+    assert!(enet_like > 0, "ENet host harus dikirim lewat jalur langsung selama jendela PING");
+
+    // 5. Tanpa PING baru jendela 1,5 dtk habis: tujuan kembali ke relay (client dihubungi lewat relay, tidak ada sambung ulang).
+    std::thread::sleep(Duration::from_millis(1800));
+    direct.drain(Duration::from_millis(100));
+    let (_, _) = direct.drain(Duration::from_millis(100));
+    // Ulangan PING lama (disalin pengamat) tidak membuka jendela lagi.
+    let thief = UdpSocket::bind("[::1]:0").unwrap();
+    let mut replay = Sender::new(P2pKey::derive(&KEY), Direction::ClientToHost, Socket::Control);
+    let stale = replay.make(Kind::Ping); // penghitung 1 sudah terpakai oleh PROBE pertama client langsung
+    thief.send_to(&stale, DirectClient::host_control(&rig)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.host.stream_snapshot().unwrap().control_connected, "tidak ada putus karena perpindahan jalur");
+    let (_, _) = direct.drain(Duration::from_millis(100));
+
+    // 6. /cancel sekarang: pesan terminasi harus sampai di client lewat RELAY (bukan soket langsung).
+    let (_, xml) = https_get(&rig, &rig.client, &format!("/cancel?{UID}"));
+    assert_eq!(tag(&xml, "cancel").as_deref(), Some("1"));
+    let mut termination = None;
+    let disconnected = client.pump(Duration::from_secs(5), |event| match event {
+        Some(enet::EventNoRef::Receive { packet, .. }) => {
+            termination = Some(control::open(&KEY, Origin::Host, packet.data()));
+            false
+        }
+        Some(enet::EventNoRef::Disconnect { .. }) => true,
+        _ => false,
+    });
+    assert_eq!(termination, Some(Ok((packet_type::TERMINATION, TERMINATION_CLOSED.to_be_bytes().to_vec()))));
+    assert!(disconnected);
+    assert_eq!(direct.drain(Duration::from_millis(300)).1, 0, "setelah jendela habis tidak ada ENet ke alamat langsung");
+}
+
+#[test]
+fn enet_survives_a_switch_with_pings_and_the_direct_window_serves_the_host_to_client_message() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(mut direct) = DirectClient::new() else { return };
+    let (_, connect_data) = rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(true).to_sdp_line()));
+    let mut client = ControlClient::connect(&rig, connect_data);
+    assert!(client.wait_connected());
+    // Selama PING(Control) terus datang (tiap 500 ms, seperti client) pesan reliable dari client terus diterima host,
+    // dan host tidak memutus (satu koneksi ENet, tanpa sambung ulang).
+    for round in 0..6 {
+        direct.send(&rig, Kind::Ping);
+        client.send(packet_type::PERIODIC_PING, &[0; 8]);
+        client.pump(Duration::from_millis(150), |_| false);
+        assert!(rig.host.stream_snapshot().unwrap().control_connected, "ronde {round}");
+    }
+    assert!(rig.host.stream_snapshot().is_some_and(|s| s.messages.get(&packet_type::PERIODIC_PING).copied().unwrap_or(0) >= 6));
+    let (_, enet_like) = direct.drain(Duration::from_millis(300));
+    assert!(enet_like > 0, "selama PING berlangsung ENet host mengalir lewat alamat langsung");
+}
+
+#[test]
+fn without_a_client_control_candidate_the_control_channel_stays_on_the_relay() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(mut direct) = DirectClient::new() else { return };
+    let (_, connect_data) = rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(false).to_sdp_line()));
+    assert!(rig.host.stream_snapshot().unwrap().p2p, "video/audio tetap p2p");
+    // Tidak ada PROBE(Control) ke mana pun.
+    let (kinds, enet_like) = direct.drain(Duration::from_millis(800));
+    assert_eq!((kinds.len(), enet_like), (0, 0));
+    let mut client = ControlClient::connect(&rig, connect_data);
+    assert!(client.wait_connected());
+    // PING(Control) bertanda yang dikirim tetap tidak berpengaruh: tanpa c= dari client itu bukan paket kontrol bagi host.
+    direct.send(&rig, Kind::Probe);
+    direct.send(&rig, Kind::Ping);
+    client.send(packet_type::PERIODIC_PING, &[0; 8]);
+    client.pump(Duration::from_millis(400), |_| false);
+    let (kinds, enet_like) = direct.drain(Duration::from_millis(300));
+    assert_eq!((kinds.len(), enet_like), (0, 0), "tanpa c= tidak ada ACK dan tidak ada ENet ke alamat langsung");
+    assert!(rig.host.stream_snapshot().unwrap().control_connected);
+}
+
+#[test]
+fn a_control_probe_through_the_relay_restarts_the_burst_including_the_control_candidate() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(mut direct) = DirectClient::new() else { return };
+    rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(true).to_sdp_line()));
+    std::thread::sleep(Duration::from_millis(5600));
+    direct.drain(Duration::from_millis(100));
+    // PROBE(Control) bertanda tiba lewat relay (IPv4 mapped di soket dual-stack).
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    relay.send_to(&direct.control_tx.make(Kind::Probe), ("127.0.0.1", rig.host.ports.control)).unwrap();
+    let mut rx = Receiver::new(P2pKey::derive(&KEY), Direction::HostToClient, Socket::Control);
+    assert!(matches!(recv_class(&relay, &mut rx), Some(Class::P2p(p)) if p.kind == Kind::Ack), "ACK kembali ke pengirim (relay)");
+    let (kinds, _) = direct.drain(Duration::from_millis(800));
+    assert!(kinds.contains(&Kind::Probe), "semburan baru ke kandidat kontrol dari ANNOUNCE: {kinds:?}");
+    let snapshot = rig.host.stream_snapshot().unwrap();
+    assert_eq!((snapshot.video_client, snapshot.audio_client), (None, None));
+}
+
+#[test]
+fn enet_datagrams_from_an_unauthorized_ipv6_address_are_dropped_once_the_peer_is_known() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(direct) = DirectClient::new() else { return };
+    let (_, connect_data) = rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(true).to_sdp_line()));
+    let mut client = ControlClient::connect(&rig, connect_data);
+    assert!(client.wait_connected());
+    client.send(packet_type::START_B, &[0]);
+    assert!(client.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::START_B))));
+    // Pengamat mengirim sampah dan paket ENet berbentuk benar (tanpa PING bertanda, jadi bukan alamat langsung yang sah).
+    let thief = UdpSocket::bind("[::1]:0").unwrap();
+    for junk in [vec![0xFFu8; 40], vec![0u8; 12], vec![0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]] {
+        thief.send_to(&junk, DirectClient::host_control(&rig)).unwrap();
+    }
+    client.send(packet_type::PERIODIC_PING, &[0; 8]);
+    assert!(client.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.get(&packet_type::PERIODIC_PING) == Some(&1))), "sesi tetap sehat");
+    assert!(rig.host.stream_snapshot().unwrap().control_connected);
+}
+
+/// Peer lama mati tanpa Disconnect (jaringan putus/aplikasi crash), lalu client baru menyambung dari port relay lain lewat
+/// /resume. Alamat virtual V lama tidak boleh membuat CONNECT baru dibuang sampai peer lama timeout (5-30 dtk).
+fn resume_after_silent_death_connects_quickly(with_control_candidate: bool) {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(direct) = DirectClient::new() else { return };
+    let line = format!("{}\r\n", direct.candidate(with_control_candidate).to_sdp_line());
+    let (_, first_data) = rtsp_announce_control(&rig, &line);
+    let mut first = ControlClient::connect(&rig, first_data);
+    assert!(first.wait_connected());
+    first.send(packet_type::START_B, &[0]);
+    assert!(first.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::START_B))));
+    drop(first); // mati tanpa Disconnect
+
+    let (_, xml) = https_get(&rig, &rig.client, &format!("/resume?{UID}&rikey={}&rikeyid=1&corever=1", hex_encode(&KEY)));
+    assert_eq!(tag(&xml, "resume").as_deref(), Some("1"), "{xml}");
+    let control = rtsp_call(&rig, &KEY, 1, "SETUP", "streamid=control/13/0", "").unwrap();
+    let second_data: u32 = control.header("X-SS-Connect-Data").unwrap().parse().unwrap();
+    assert_eq!(rtsp_call(&rig, &KEY, 2, "ANNOUNCE", "streamid=control/13/0", &(sdp(7) + &line)).unwrap().status, 200);
+    let mut second = ControlClient::connect(&rig, second_data);
+    assert!(second.wait_connected(), "CONNECT dari port baru harus diterima tanpa menunggu peer lama timeout");
+    second.send(packet_type::START_B, &[0]);
+    assert!(second.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::START_B))));
+}
+
+#[test]
+fn p2p_host_accepts_a_resumed_client_from_a_new_port_while_the_old_peer_is_silent() {
+    resume_after_silent_death_connects_quickly(true);
+}
+
+#[test]
+fn p2p_host_does_not_filter_clients_that_did_not_agree_on_direct_control() {
+    resume_after_silent_death_connects_quickly(false);
+}
+
+#[test]
+fn undecryptable_message_during_the_direct_window_is_dropped_but_on_the_relay_it_still_ends_the_session() {
+    let rig = paired_rig_with("0.0.0.0", true, Some("::1".parse().unwrap()));
+    let Some(mut direct) = DirectClient::new() else { return };
+    let (_, connect_data) = rtsp_announce_control(&rig, &format!("{}\r\n", direct.candidate(true).to_sdp_line()));
+    let mut client = ControlClient::connect(&rig, connect_data);
+    assert!(client.wait_connected());
+    client.send(packet_type::START_B, &[0]);
+    assert!(client.pump(Duration::from_secs(3), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::START_B))));
+
+    let mut forged = control::seal(&KEY, 99, Origin::Client, packet_type::INPUT_DATA, &[1, 2, 3, 4]);
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    // Jendela langsung terbuka: pesan rusak (mis. disuntik penyerang lewat alamat langsung) hanya dibuang.
+    direct.send(&rig, Kind::Ping);
+    std::thread::sleep(Duration::from_millis(100));
+    client.send_raw(&forged);
+    client.pump(Duration::from_millis(500), |_| false);
+    assert!(rig.host.stream_snapshot().is_some_and(|s| s.control_connected), "sesi harus tetap hidup");
+    client.send(packet_type::PERIODIC_PING, &[0; 8]);
+    assert!(client.pump(Duration::from_secs(2), |_| rig.host.stream_snapshot().is_some_and(|s| s.messages.contains_key(&packet_type::PERIODIC_PING))));
+
+    // Jendela habis (tanpa PING baru): perilaku lama, pesan rusak mengakhiri sesi.
+    std::thread::sleep(Duration::from_millis(1800));
+    client.send_raw(&forged);
+    assert!(client.pump(Duration::from_secs(5), |e| matches!(e, Some(enet::EventNoRef::Disconnect { .. }))));
+    assert!(rig.host.stream_snapshot().is_none());
 }

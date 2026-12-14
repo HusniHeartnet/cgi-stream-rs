@@ -10,6 +10,8 @@ cgi-stream-proto = { path = "../proto" }
 aes = "0.8"
 aes-gcm = "0.10"
 rand = "0.8"
+rusty_enet = "0.4"
+socket2 = "0.5"
 rcgen = "0.13"
 rsa = { version = "0.9", features = ["sha2"] }
 unsafe-libopus = "0.2"
